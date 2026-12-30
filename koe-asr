@@ -1,0 +1,5 @@
+#!/bin/bash
+set -e
+bin="$(dirname "$0")/build/koe-asr"
+[[ -x "$bin" ]] || { echo 'Run ./scripts/setup.sh --no-models first' >&2; exit 1; }
+exec "$bin" "$@"

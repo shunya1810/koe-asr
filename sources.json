@@ -1,0 +1,14 @@
+{
+  "upstream": {
+    "url": "https://github.com/handy-computer/transcribe.cpp",
+    "commit": "fcdf11ce393741db1bf7a84c9d3b6d74c6684866"
+  },
+  "asr": {
+    "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+    "sha256": "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+  },
+  "diarize": {
+    "url": "https://huggingface.co/handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/60ebab3ef7cae9869be0abcde13360347e96ba03/diar_streaming_sortformer_4spk-v2.1-F16.gguf",
+    "sha256": "62faec7b99ad23e323087597604b50728abe85089b6364970b019a845547bf99"
+  }
+}

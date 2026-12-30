@@ -1,0 +1,1920 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1cd1884..2ab0a13 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -202,6 +202,21 @@ endif()
+ # gate (see metal_backend_lacks_simdgroup_mm in transcribe-load-common.cpp).
+ if(GGML_METAL)
+     target_compile_definitions(transcribe PRIVATE TRANSCRIBE_HAS_METAL=1)
++    if(APPLE)
++        target_sources(transcribe PRIVATE
++            arch/cohere_v2/ane_encoder.mm
++            arch/sortformer/ane_sortformer.mm)
++        set_source_files_properties(
++            arch/cohere_v2/ane_encoder.mm
++            arch/sortformer/ane_sortformer.mm
++            PROPERTIES
++            LANGUAGE CXX
++            COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
++        target_compile_definitions(transcribe PRIVATE
++            TRANSCRIBE_COHERE_V2_ANE=1
++            TRANSCRIBE_SORTFORMER_ANE=1)
++        target_link_libraries(transcribe PRIVATE "-framework CoreML" "-framework Foundation")
++    endif()
+ endif()
+ 
+ if(TRANSCRIBE_ENABLE_VALIDATION_HOOKS)
+diff --git a/src/arch/cohere_v2/cohere_v2.h b/src/arch/cohere_v2/cohere_v2.h
+index d171208..26f05b7 100644
+--- a/src/arch/cohere_v2/cohere_v2.h
++++ b/src/arch/cohere_v2/cohere_v2.h
+@@ -19,6 +19,7 @@
+ 
+ #pragma once
+ 
++#include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "ggml.h"
+ #include "text.h"
+@@ -36,6 +37,10 @@
+ 
+ namespace transcribe::cohere_v2 {
+ 
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++class AneEncoder;
++#endif
++
+ void apply_family_invariants(transcribe_model & model);
+ 
+ // Debug dump level (TRANSCRIBE_COHERE_V2_DUMP_LEVEL, default full when
+@@ -94,15 +99,40 @@ struct CohereV2Model final : public transcribe_model {
+ 
+     std::optional<transcribe::MelFrontend> mel;
+ 
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++    std::unique_ptr<AneEncoder> ane_encoder;
++#endif
++
+     CohereV2Model() = default;
+     ~CohereV2Model() override;
+ };
+ 
++// Layer tensors use [head dimension, position, head, stream] for both K and V.
++struct BatchedKvCache {
++    struct Layer {
++        ggml_tensor * self_k;
++        ggml_tensor * self_v;
++        ggml_tensor * cross_k;
++        ggml_tensor * cross_v;
++    };
++    std::vector<Layer> layers;
++    ggml_context * ctx = nullptr;
++    ggml_backend_buffer_t buffer = nullptr;
++    ggml_gallocr_t alloc = nullptr;
++    ggml_tensor * mask = nullptr;
++    ggml_type cross_type = GGML_TYPE_F16;
++    int capacity = 0, context = 0, frames = 0;
++
++    ~BatchedKvCache();
++    bool reserve(ggml_backend_t backend, const HParams & hp, int batch, int cap, int length);
++};
++
+ struct CohereV2Session final : public transcribe_session {
+     std::vector<float>                    mel_buf;
+     // Decoder caches, reused across runs / chunks (index = batch stream).
+     std::vector<std::unique_ptr<KvCache>> caches;
+ 
++    BatchedKvCache batched;
+     CohereV2Session() = default;
+     ~CohereV2Session() override;
+ };
+diff --git a/src/arch/cohere_v2/decoder.cpp b/src/arch/cohere_v2/decoder.cpp
+index 4091bcf..2464faf 100644
+--- a/src/arch/cohere_v2/decoder.cpp
++++ b/src/arch/cohere_v2/decoder.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <string>
+ 
+ namespace transcribe::cohere_v2 {
+@@ -108,6 +109,71 @@ CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const H
+     return cg;
+ }
+ 
++BatchedKvCache::~BatchedKvCache() {
++    if (alloc) ggml_gallocr_free(alloc);
++    if (buffer) safe_buffer_free(buffer);
++    if (ctx) ggml_free(ctx);
++}
++
++bool BatchedKvCache::reserve(ggml_backend_t backend, const HParams & hp, int batch, int cap, int length) {
++    const ggml_type want_cross = std::getenv("ASRB_CROSS_KV_F16") ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
++    if (!alloc) {
++        alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++        if (!alloc) return false;
++    }
++    if (buffer && cross_type == want_cross && capacity >= batch && context >= cap && frames >= length) return true;
++    if (buffer) safe_buffer_free(buffer);
++    if (ctx) ggml_free(ctx);
++    buffer = nullptr;
++    cross_type = want_cross;
++    capacity = std::max(capacity, batch);
++    context = std::max(context, GGML_PAD(cap, 64));
++    frames = std::max(frames, GGML_PAD(length, 32));
++    layers.resize(hp.dec_n_layers);
++    ctx = ggml_init({(4 * layers.size() + 2) * ggml_tensor_overhead() + 256, nullptr, true});
++    if (!ctx) return false;
++    auto tensor = [&](ggml_type ty, int positions, int heads) {
++        return ggml_new_tensor_4d(ctx, ty, hp.dec_head_dim, positions, heads, capacity);
++    };
++    for (auto & layer : layers) {
++        layer.self_k = tensor(GGML_TYPE_F16, context, hp.dec_n_kv_heads);
++        layer.self_v = tensor(GGML_TYPE_F16, context, hp.dec_n_kv_heads);
++        layer.cross_k = tensor(cross_type, frames, hp.dec_n_heads);
++        layer.cross_v = tensor(cross_type, frames, hp.dec_n_heads);
++    }
++    mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, frames, 1, 1, capacity);
++    buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buffer) return false;
++    ggml_backend_buffer_clear(buffer, 0);
++    return true;
++}
++
++static ggml_tensor * batch_view(ggml_context * ctx, ggml_tensor * t, int length, int batch) {
++    return ggml_view_4d(ctx, t, t->ne[0], length, t->ne[2], batch, t->nb[1], t->nb[2], t->nb[3], 0);
++}
++
++CrossKvGraph build_batch_cross(ggml_context * ctx, const Weights & w, const HParams & hp,
++                               BatchedKvCache & cache, int batch, int frames) {
++    CrossKvGraph cg;
++    cg.graph = ggml_new_graph_custom(ctx, 1024, false);
++    cg.enc_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.dec_d_model, frames * batch);
++    ggml_set_input(cg.enc_in);
++    for (int l = 0; l < hp.dec_n_layers; ++l) {
++        const auto & b = w.dec_blocks[l];
++        const auto & layer = cache.layers[l];
++        auto project = [&](ggml_tensor * weight, ggml_tensor * norm, ggml_tensor * dst) {
++            auto * y = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, weight, cg.enc_in),
++                                       hp.dec_head_dim, hp.dec_n_heads, frames, batch);
++            if (norm) y = rms(ctx, y, norm, hp.dec_rms_eps);
++            auto * target = batch_view(ctx, dst, frames, batch);
++            ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, y, 0, 2, 1, 3), target));
++        };
++        project(b.cross_k_w, b.cross_k_norm, layer.cross_k);
++        project(b.cross_v_w, nullptr, layer.cross_v);
++    }
++    return cg;
++}
++
+ DecodeGraph build_decode_graph(ggml_context *                 ctx,
+                                const Weights &                w,
+                                const HParams &                hp,
+@@ -141,37 +207,69 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
+     dg.tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
+     ggml_set_name(dg.tokens, "dec.tokens");
+     ggml_set_input(dg.tokens);
+-    dg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
+-    dg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
+-    ggml_set_name(dg.rope_cos, "dec.rope.cos");
+-    ggml_set_name(dg.rope_sin, "dec.rope.sin");
+-    ggml_set_input(dg.rope_cos);
+-    ggml_set_input(dg.rope_sin);
+-    ggml_tensor * cos3 = ggml_reshape_3d(ctx, dg.rope_cos, hd, 1, R);
+-    ggml_tensor * sin3 = ggml_reshape_3d(ctx, dg.rope_sin, hd, 1, R);
+-    if (n > 1) {
+-        dg.causal_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, streams[0].n_past + n, n);
+-        ggml_set_name(dg.causal_mask, "dec.causal_mask");
+-        ggml_set_input(dg.causal_mask);
+-    }
+-    if (opt.static_kv > 0) {
++    ggml_tensor * cos3 = nullptr;
++    ggml_tensor * sin3 = nullptr;
++    if (opt.batch) {
+         dg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
++        dg.rows = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, n, 1, B);
++        dg.self_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, opt.static_window, n);
+         ggml_set_input(dg.rope_pos);
+-        for (int s = 0; s < B; ++s) {
+-            ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+-            ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
+-            const int     nc = streams[s].cache->n_ctx;
+-            const int     wn = opt.static_window > 0 ? std::min(opt.static_window, nc) : nc;
+-            ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wn, 1);
+-            ggml_set_input(ki);
+-            ggml_set_input(vi);
+-            ggml_set_input(km);
+-            dg.k_idx.push_back(ki);
+-            dg.v_idx.push_back(vi);
+-            dg.kv_mask.push_back(km);
++        ggml_set_input(dg.rows);
++        ggml_set_input(dg.self_mask);
++        // Metal indexes every query row during prefill. Greedy steps share
++        // the persistent, single-query mask across all window sizes.
++        if (n == 1) {
++            dg.cross_mask = ggml_view_4d(ctx, opt.batch->mask, opt.frames, 1, 1, B,
++                                         opt.frames * sizeof(ggml_fp16_t), opt.frames * sizeof(ggml_fp16_t),
++                                         opt.frames * sizeof(ggml_fp16_t), 0);
++        } else {
++            dg.cross_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, opt.frames, n, 1, B);
++            ggml_set_input(dg.cross_mask);
++        }
++    } else {
++        dg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
++        dg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
++        ggml_set_name(dg.rope_cos, "dec.rope.cos");
++        ggml_set_name(dg.rope_sin, "dec.rope.sin");
++        ggml_set_input(dg.rope_cos);
++        ggml_set_input(dg.rope_sin);
++        cos3 = ggml_reshape_3d(ctx, dg.rope_cos, hd, 1, R);
++        sin3 = ggml_reshape_3d(ctx, dg.rope_sin, hd, 1, R);
++        if (n > 1) {
++            dg.causal_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, streams[0].n_past + n, n);
++            ggml_set_name(dg.causal_mask, "dec.causal_mask");
++            ggml_set_input(dg.causal_mask);
+         }
++        if (opt.static_kv > 0) {
++            dg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
++            ggml_set_input(dg.rope_pos);
++            for (int s = 0; s < B; ++s) {
++                ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
++                ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
++                const int     nc = streams[s].cache->n_ctx;
++                const int     wn = opt.static_window > 0 ? std::min(opt.static_window, nc) : nc;
++                ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wn, 1);
++                ggml_set_input(ki);
++                ggml_set_input(vi);
++                ggml_set_input(km);
++                dg.k_idx.push_back(ki);
++                dg.v_idx.push_back(vi);
++                dg.kv_mask.push_back(km);
++            }
++        }
++
+     }
+ 
++    auto split_heads = [&](ggml_tensor * t) {
++        auto * view = ggml_view_4d(ctx, t, hd, t->ne[1], n, B, t->nb[1], t->nb[2], n * t->nb[2], 0);
++        return ggml_permute(ctx, view, 0, 2, 1, 3);
++    };
++    auto flash = [&](ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * mask) {
++        auto * out = ggml_flash_attn_ext(ctx, split_heads(q), k, v, mask, kq_scale, 0.0f, 0.0f);
++        ggml_prec_set_acc(out, GGML_PREC_F32);
++        return ggml_reshape_2d(ctx, out, hd * H, R);
++    };
++
+     // M CohereAsrV2Decoder.forward: embed_tokens (no scale).
+     ggml_tensor * x = ggml_get_rows(ctx, w.dec_embed, dg.tokens);  // [D, R]
+     if (opt.dumps_decoder) {
+@@ -222,55 +320,68 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
+                 q = rope(ctx, rms(ctx, q, b.self_q_norm, eps), cos3, sin3);
+                 k = rope(ctx, rms(ctx, k, b.self_k_norm, eps), cos3, sin3);
+             }
+-            std::vector<ggml_tensor *> outs;
+-            outs.reserve(B);
+-            for (int s = 0; s < B; ++s) {
+-                KvCache &     c    = *streams[s].cache;
+-                const int     p    = streams[s].n_past;
+-                const size_t  loff = static_cast<size_t>(l) * c.self_k->nb[3];
+-                const size_t  voff = static_cast<size_t>(l) * c.self_v->nb[3];
+-                ggml_tensor * ks   = ggml_view_3d(ctx, k, hd, Hkv, n, k->nb[1], k->nb[2], s * n * k->nb[2]);
+-                ggml_tensor * vs   = ggml_view_3d(ctx, v, hd, Hkv, n, v->nb[1], v->nb[2], s * n * v->nb[2]);
+-                ggml_tensor * K    = nullptr;
+-                ggml_tensor * V    = nullptr;
+-                if (opt.static_kv > 0) {
+-                    // Write the new K row / V column at the input indices,
+-                    // then attend over the first W cache rows (the static
+-                    // window, masked beyond n_past).
+-                    const int     N  = c.n_ctx;
+-                    ggml_tensor * kl = ggml_view_3d(ctx, c.self_k, hd, N, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
+-                    ggml_tensor * vl = ggml_view_2d(ctx, c.self_v, 1, static_cast<int64_t>(N) * hd * Hkv,
+-                                                    ggml_element_size(c.self_v), voff);
+-                    ggml_tensor * kw = ggml_set_rows(ctx, kl, ggml_reshape_3d(ctx, ks, hd, 1, Hkv), dg.k_idx[s]);
+-                    ggml_tensor * vw = ggml_set_rows(
+-                        ctx, vl, ggml_reshape_2d(ctx, vs, 1, static_cast<int64_t>(hd) * Hkv), dg.v_idx[s]);
+-                    const int W = opt.static_window > 0 ? std::min(opt.static_window, N) : N;
+-                    K           = W == N ? kw : ggml_view_3d(ctx, kw, hd, W, Hkv, kw->nb[1], kw->nb[2], 0);
+-                    V           = ggml_view_3d(ctx, vw, W, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], 0);
+-                } else {
+-                    ggml_tensor * kdst = ggml_view_3d(ctx, c.self_k, hd, n, Hkv, c.self_k->nb[1], c.self_k->nb[2],
+-                                                      loff + static_cast<size_t>(p) * c.self_k->nb[1]);
+-                    ggml_tensor * vdst = ggml_view_3d(ctx, c.self_v, n, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2],
+-                                                      voff + static_cast<size_t>(p) * c.self_v->nb[0]);
+-                    ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, ks, 0, 2, 1, 3), kdst));
+-                    ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, vs, 1, 2, 0, 3), vdst));
+-                    const int n_kv = p + n;
+-                    K              = ggml_view_3d(ctx, c.self_k, hd, n_kv, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
+-                    V              = ggml_view_3d(ctx, c.self_v, n_kv, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
++            ggml_tensor * att;
++            if (opt.batch) {
++                const auto & layer = opt.batch->layers[l];
++                auto write = [&](ggml_tensor * dst, ggml_tensor * src) {
++                    auto * updated = ggml_set_rows(ctx, batch_view(ctx, dst, opt.batch->context, B),
++                                                   split_heads(src), dg.rows);
++                    return batch_view(ctx, updated, opt.static_window, B);
++                };
++                auto * keys = write(layer.self_k, k);
++                auto * values = write(layer.self_v, v);
++                att = flash(q, keys, values, dg.self_mask);
++            } else {
++                std::vector<ggml_tensor *> outs;
++                outs.reserve(B);
++                for (int s = 0; s < B; ++s) {
++                    KvCache &     c    = *streams[s].cache;
++                    const int     p    = streams[s].n_past;
++                    const size_t  loff = static_cast<size_t>(l) * c.self_k->nb[3];
++                    const size_t  voff = static_cast<size_t>(l) * c.self_v->nb[3];
++                    ggml_tensor * ks   = ggml_view_3d(ctx, k, hd, Hkv, n, k->nb[1], k->nb[2], s * n * k->nb[2]);
++                    ggml_tensor * vs   = ggml_view_3d(ctx, v, hd, Hkv, n, v->nb[1], v->nb[2], s * n * v->nb[2]);
++                    ggml_tensor * K    = nullptr;
++                    ggml_tensor * V    = nullptr;
++                    if (opt.static_kv > 0) {
++                        // Write the new K row / V column at the input indices,
++                        // then attend over the first W cache rows (the static
++                        // window, masked beyond n_past).
++                        const int     N  = c.n_ctx;
++                        ggml_tensor * kl = ggml_view_3d(ctx, c.self_k, hd, N, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
++                        ggml_tensor * vl = ggml_view_2d(ctx, c.self_v, 1, static_cast<int64_t>(N) * hd * Hkv,
++                                                        ggml_element_size(c.self_v), voff);
++                        ggml_tensor * kw = ggml_set_rows(ctx, kl, ggml_reshape_3d(ctx, ks, hd, 1, Hkv), dg.k_idx[s]);
++                        ggml_tensor * vw = ggml_set_rows(
++                            ctx, vl, ggml_reshape_2d(ctx, vs, 1, static_cast<int64_t>(hd) * Hkv), dg.v_idx[s]);
++                        const int W = opt.static_window > 0 ? std::min(opt.static_window, N) : N;
++                        K           = W == N ? kw : ggml_view_3d(ctx, kw, hd, W, Hkv, kw->nb[1], kw->nb[2], 0);
++                        V           = ggml_view_3d(ctx, vw, W, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], 0);
++                    } else {
++                        ggml_tensor * kdst = ggml_view_3d(ctx, c.self_k, hd, n, Hkv, c.self_k->nb[1], c.self_k->nb[2],
++                                                          loff + static_cast<size_t>(p) * c.self_k->nb[1]);
++                        ggml_tensor * vdst = ggml_view_3d(ctx, c.self_v, n, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2],
++                                                          voff + static_cast<size_t>(p) * c.self_v->nb[0]);
++                        ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, ks, 0, 2, 1, 3), kdst));
++                        ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, vs, 1, 2, 0, 3), vdst));
++                        const int n_kv = p + n;
++                        K              = ggml_view_3d(ctx, c.self_k, hd, n_kv, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
++                        V              = ggml_view_3d(ctx, c.self_v, n_kv, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
++                    }
++                    ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
++                    ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);  // [hd, n, H]
++                    // GQA: mul_mat broadcasts K / V over ne2 (q head h -> kv head
++                    // h / (H / Hkv)), as repeat_kv.
++                    ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);  // [n_kv, n, H]
++                    kq = ggml_soft_max_ext(ctx, kq, opt.static_kv > 0 ? dg.kv_mask[s] : dg.causal_mask, kq_scale, 0.0f);
++                    ggml_tensor * o = ggml_mul_mat(ctx, V, kq);  // [hd, n, H]
++                    // [hd, n, H] -> [hd, H, n]; with n == 1 the bytes already are
++                    // in that order (the copy would be the identity).
++                    o               = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));
++                    outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
+                 }
+-                ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
+-                ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);  // [hd, n, H]
+-                // GQA: mul_mat broadcasts K / V over ne2 (q head h -> kv head
+-                // h / (H / Hkv)), as repeat_kv.
+-                ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);  // [n_kv, n, H]
+-                kq = ggml_soft_max_ext(ctx, kq, opt.static_kv > 0 ? dg.kv_mask[s] : dg.causal_mask, kq_scale, 0.0f);
+-                ggml_tensor * o = ggml_mul_mat(ctx, V, kq);  // [hd, n, H]
+-                // [hd, n, H] -> [hd, H, n]; with n == 1 the bytes already are
+-                // in that order (the copy would be the identity).
+-                o               = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));
+-                outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
++                att = act(concat_streams(outs));
+             }
+-            ggml_tensor * att = act(concat_streams(outs));
+             x                 = ggml_add(ctx, x, ggml_mul_mat(ctx, b.self_o_w, att));
+         }
+ 
+@@ -279,24 +390,32 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
+             ggml_tensor * h = act(rms(ctx, x, b.norm_cross_w, eps));
+             ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.cross_q_w, h), hd, H, R);
+             q               = rms(ctx, q, b.cross_q_norm, eps);
+-            std::vector<ggml_tensor *> outs;
+-            outs.reserve(B);
+-            for (int s = 0; s < B; ++s) {
+-                KvCache &     c  = *streams[s].cache;
+-                const int     T  = c.T;
+-                ggml_tensor * Kc = ggml_view_3d(ctx, c.cross_k, hd, T, H, c.cross_k->nb[1], c.cross_k->nb[2],
+-                                                static_cast<size_t>(l) * c.cross_k->nb[3]);
+-                ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, T, hd, H, c.cross_v->nb[1], c.cross_v->nb[2],
+-                                                static_cast<size_t>(l) * c.cross_v->nb[3]);
+-                ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
+-                ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);
+-                ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);                                       // [T, n, H]
+-                kq               = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
+-                ggml_tensor * o  = ggml_mul_mat(ctx, Vc, kq);                                      // [hd, n, H]
+-                o                = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // see self-attention
+-                outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
++            ggml_tensor * att;
++            if (opt.batch) {
++                const auto & layer = opt.batch->layers[l];
++                auto * keys = batch_view(ctx, layer.cross_k, opt.frames, B);
++                auto * values = batch_view(ctx, layer.cross_v, opt.frames, B);
++                att = flash(q, keys, values, dg.cross_mask);
++            } else {
++                std::vector<ggml_tensor *> outs;
++                outs.reserve(B);
++                for (int s = 0; s < B; ++s) {
++                    KvCache &     c  = *streams[s].cache;
++                    const int     T  = c.T;
++                    ggml_tensor * Kc = ggml_view_3d(ctx, c.cross_k, hd, T, H, c.cross_k->nb[1], c.cross_k->nb[2],
++                                                    static_cast<size_t>(l) * c.cross_k->nb[3]);
++                    ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, T, hd, H, c.cross_v->nb[1], c.cross_v->nb[2],
++                                                    static_cast<size_t>(l) * c.cross_v->nb[3]);
++                    ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
++                    ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);
++                    ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);                                       // [T, n, H]
++                    kq               = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
++                    ggml_tensor * o  = ggml_mul_mat(ctx, Vc, kq);                                      // [hd, n, H]
++                    o                = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // see self-attention
++                    outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
++                }
++                att = act(concat_streams(outs));
+             }
+-            ggml_tensor * att = act(concat_streams(outs));
+             x                 = ggml_add(ctx, x, ggml_mul_mat(ctx, b.cross_o_w, att));
+         }
+ 
+diff --git a/src/arch/cohere_v2/decoder.h b/src/arch/cohere_v2/decoder.h
+index fc4ac3f..23c25cf 100644
+--- a/src/arch/cohere_v2/decoder.h
++++ b/src/arch/cohere_v2/decoder.h
+@@ -35,12 +35,18 @@ struct CrossKvGraph {
+ 
+ CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const HParams & hp, KvCache & cache);
+ 
++CrossKvGraph build_batch_cross(ggml_context * ctx, const Weights & w, const HParams & hp,
++                               BatchedKvCache & cache, int batch, int frames);
++
+ struct DecStream {
+     KvCache * cache  = nullptr;
+     int       n_past = 0;  // tokens already in the self cache
+ };
+ 
+ struct DecodeOptions {
++    BatchedKvCache * batch = nullptr;
++    int frames = 0;
++
+     int  n_tok         = 1;  // new tokens per stream (all streams share n_past when n_tok > 1)
+     // Feed every projection a padded-stride (non-contiguous) view of its
+     // activations, which makes ggml-cpu skip llamafile sgemm and take its
+@@ -75,6 +81,10 @@ struct DecodeOptions {
+ };
+ 
+ struct DecodeGraph {
++    ggml_tensor * rows = nullptr;
++    ggml_tensor * self_mask = nullptr;
++    ggml_tensor * cross_mask = nullptr;
++
+     ggml_cgraph * graph       = nullptr;
+     ggml_tensor * tokens      = nullptr;  // [n_tok * B] i32 (stream-major)
+     ggml_tensor * rope_cos    = nullptr;  // [hd, n_tok * B]
+diff --git a/src/arch/cohere_v2/encoder.cpp b/src/arch/cohere_v2/encoder.cpp
+index d5db1f3..342614d 100644
+--- a/src/arch/cohere_v2/encoder.cpp
++++ b/src/arch/cohere_v2/encoder.cpp
+@@ -275,14 +275,23 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
+     const int T = t_full;
+ 
+     // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
+-    eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+-    eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+-    ggml_set_name(eg.rope_cos, "enc.rope.cos");
+-    ggml_set_name(eg.rope_sin, "enc.rope.sin");
+-    ggml_set_input(eg.rope_cos);
+-    ggml_set_input(eg.rope_sin);
+-    ggml_tensor * cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
+-    ggml_tensor * sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
++    const bool    use_rope_ext = cfg.metal && cfg.dump_level == DumpLevel::None;
++    ggml_tensor * cos3         = nullptr;
++    ggml_tensor * sin3         = nullptr;
++    if (use_rope_ext) {
++        eg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
++        ggml_set_name(eg.rope_pos, "enc.rope.pos");
++        ggml_set_input(eg.rope_pos);
++    } else {
++        eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
++        eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
++        ggml_set_name(eg.rope_cos, "enc.rope.cos");
++        ggml_set_name(eg.rope_sin, "enc.rope.sin");
++        ggml_set_input(eg.rope_cos);
++        ggml_set_input(eg.rope_sin);
++        cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
++        sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
++    }
+     if (t_valid < T) {
+         // Key mask (create_bidirectional_mask over the subsampled attention
+         // mask) and the conv module's frame mask.
+@@ -342,8 +351,15 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
+                 k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
+                 v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
+             }
+-            q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
+-            k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
++            if (use_rope_ext) {
++                q = ggml_rope_ext(ctx, bd.rms(q, b.attn_q_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
++                                  hp.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++                k = ggml_rope_ext(ctx, bd.rms(k, b.attn_k_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
++                                  hp.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
++            } else {
++                q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
++                k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
++            }
+ 
+             ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
+             ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
+@@ -571,16 +587,203 @@ void fill_encoder_inputs(const EncoderGraph & eg,
+         }
+         ggml_backend_tensor_set(eg.conv_mask, v.data(), 0, v.size() * sizeof(float));
+     }
+-    std::vector<float> c, s;
+-    rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, T, c, s);
+-    ggml_backend_tensor_set(eg.rope_cos, c.data(), 0, c.size() * sizeof(float));
+-    ggml_backend_tensor_set(eg.rope_sin, s.data(), 0, s.size() * sizeof(float));
+-    if (cos_keep != nullptr) {
+-        *cos_keep = std::move(c);
++    if (eg.rope_pos != nullptr) {
++        std::vector<int32_t> pos(static_cast<size_t>(T));
++        for (int t = 0; t < T; ++t) {
++            pos[t] = t;
++        }
++        ggml_backend_tensor_set(eg.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
++    } else {
++        std::vector<float> c, s;
++        rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, T, c, s);
++        ggml_backend_tensor_set(eg.rope_cos, c.data(), 0, c.size() * sizeof(float));
++        ggml_backend_tensor_set(eg.rope_sin, s.data(), 0, s.size() * sizeof(float));
++        if (cos_keep != nullptr) {
++            *cos_keep = std::move(c);
++        }
++        if (sin_keep != nullptr) {
++            *sin_keep = std::move(s);
++        }
++    }
++}
++
++PreEncodeGraph build_pre_encode_graph(ggml_context *        ctx,
++                                      const Weights &       w,
++                                      const HParams &       hp,
++                                      const EncoderConfig & cfg) {
++    PreEncodeGraph pg;
++    const int      T_mel = cfg.n_mel_frames;
++    const int      L     = cfg.n_mel_valid;
++    pg.graph             = ggml_new_graph_custom(ctx, 2048, false);
++    pg.mel_in            = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, hp.n_mels);
++    ggml_set_name(pg.mel_in, "enc.mel.in");
++    ggml_set_input(pg.mel_in);
++
++    const int pad = (hp.sub_kernel - 1) / 2;
++    const int s   = hp.sub_stride;
++    pg.sub_masks.assign(2 * hp.sub_n_stages, nullptr);
++    pg.sub_valid.assign(2 * hp.sub_n_stages, 0);
++
++    auto new_mask = [&](int stage, int T_stage, int valid) {
++        pg.sub_valid[stage] = valid;
++        if (valid >= T_stage) {
++            return;
++        }
++        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, T_stage, 1, 1);
++        ggml_set_input(m);
++        pg.sub_masks[stage] = m;
++    };
++    auto apply_mask = [&](ggml_tensor * x, int stage) -> ggml_tensor * {
++        ggml_tensor * m = pg.sub_masks[stage];
++        return m != nullptr ? ggml_mul(ctx, x, m) : x;
++    };
++
++    ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, pg.mel_in));
++    x               = ggml_reshape_4d(ctx, x, hp.n_mels, T_mel, 1, 1);
++
++    int t_full  = T_mel;
++    int t_valid = L;
++    x           = conv2d_n1(ctx, w.pre_encode.conv0_w, x, s, pad);
++    x           = conf::add_conv_bias(ctx, x, w.pre_encode.conv0_b);
++    t_full      = subsample_stage(t_full, hp);
++    t_valid     = subsample_stage(t_valid, hp);
++    new_mask(0, t_full, t_valid);
++    x = apply_mask(x, 0);
++    x = ggml_silu(ctx, x);
++
++    for (int st = 0; st + 1 < hp.sub_n_stages; ++st) {
++        x       = cfg.dw_direct ? ggml_conv_2d_dw_direct(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1) :
++                                  conf::conv_2d_dw_f32(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1);
++        x       = conf::add_conv_bias(ctx, x, w.pre_encode.dw_b[st]);
++        t_full  = subsample_stage(t_full, hp);
++        t_valid = subsample_stage(t_valid, hp);
++        new_mask(1 + 2 * st, t_full, t_valid);
++        x = apply_mask(x, 1 + 2 * st);
++        x = cfg.gpu ? pointwise_n1(ctx, w.pre_encode.pw_w[st], x) : conv2d_n1(ctx, w.pre_encode.pw_w[st], x, 1, 0);
++        x = conf::add_conv_bias(ctx, x, w.pre_encode.pw_b[st]);
++        new_mask(2 + 2 * st, t_full, t_valid);
++        x = apply_mask(x, 2 + 2 * st);
++        x = ggml_silu(ctx, x);
++    }
++    {
++        const int64_t F = x->ne[0];
++        const int64_t C = x->ne[2];
++        x               = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
++        x               = ggml_reshape_2d(ctx, x, F * C, t_full);
++    }
++    x = ggml_mul_mat(ctx, w.pre_encode.out_w, x);
++    if (w.pre_encode.out_b != nullptr) {
++        x = ggml_add(ctx, x, w.pre_encode.out_b);
+     }
+-    if (sin_keep != nullptr) {
+-        *sin_keep = std::move(s);
++    pg.pre_out = x;
++    pg.T_full  = t_full;
++    pg.T_valid = t_valid;
++    ggml_set_output(pg.pre_out);
++    ggml_build_forward_expand(pg.graph, pg.pre_out);
++    return pg;
++}
++
++void fill_pre_encode_masks(const PreEncodeGraph & pg) {
++    for (size_t i = 0; i < pg.sub_masks.size(); ++i) {
++        ggml_tensor * m = pg.sub_masks[i];
++        if (m == nullptr) {
++            continue;
++        }
++        std::vector<float> v(static_cast<size_t>(m->ne[1]), 0.0f);
++        for (int t = 0; t < pg.sub_valid[i] && t < static_cast<int>(v.size()); ++t) {
++            v[t] = 1.0f;
++        }
++        ggml_backend_tensor_set(m, v.data(), 0, v.size() * sizeof(float));
++    }
++}
++
++HeadsGraph build_heads_graph(ggml_context *        ctx,
++                             const Weights &       w,
++                             const HParams &       hp,
++                             const EncoderConfig & cfg,
++                             int                   T_full,
++                             int                   T_valid) {
++    HeadsGraph hg;
++    const int  T_mel = cfg.n_mel_frames;
++    const int  L     = cfg.n_mel_valid;
++    const int  d     = hp.enc_d_model;
++    const int  H     = hp.wbh_hidden;
++    const int  S     = hp.sub_factor;
++
++    hg.graph  = ggml_new_graph_custom(ctx, 2048, false);
++    hg.mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, hp.n_mels);
++    hg.ctc_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, T_full);
++    hg.wbh_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, T_valid);
++    ggml_set_input(hg.mel_in);
++    ggml_set_input(hg.ctc_in);
++    ggml_set_input(hg.wbh_in);
++
++    auto linear = [&](ggml_tensor * x, ggml_tensor * wt, ggml_tensor * b) {
++        ggml_tensor * y = ggml_mul_mat(ctx, wt, x);
++        return b != nullptr ? ggml_add(ctx, y, b) : y;
++    };
++
++    hg.ctc_logits = linear(hg.ctc_in, w.ctc_w, w.ctc_b);
++    ggml_set_output(hg.ctc_logits);
++    ggml_build_forward_expand(hg.graph, hg.ctc_logits);
++
++    ggml_tensor * ep = linear(hg.wbh_in, w.wbh_enc_proj_w, w.wbh_enc_proj_b);
++    ggml_tensor * hs = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, ep, H, 1, T_valid), H, S, T_valid, 1);
++    hs               = ggml_add(ctx, hs, w.wbh_subframe);
++    hs               = ggml_reshape_2d(ctx, hs, H, static_cast<int64_t>(S) * T_valid);
++    if (static_cast<int64_t>(S) * T_valid > L) {
++        hs = ggml_view_2d(ctx, hs, H, L, hs->nb[1], 0);
++    }
++    ggml_tensor * mp = nullptr;
++    if (cfg.metal) {
++        ggml_tensor * mel_c = ggml_cont(
++            ctx, ggml_transpose(ctx, ggml_view_2d(ctx, hg.mel_in, L, hp.n_mels, hg.mel_in->nb[1], 0)));
++        mp = conv1d_taps(ctx, w.wbh_mel_proj_w, mel_c, (hp.wbh_mel_kernel - 1) / 2, 1);
++    } else {
++        ggml_tensor * mel_l = ggml_cont(ctx, ggml_view_2d(ctx, hg.mel_in, L, hp.n_mels, hg.mel_in->nb[1], 0));
++        mp = conf::conv_1d_f32(ctx, w.wbh_mel_proj_w, ggml_reshape_3d(ctx, mel_l, L, hp.n_mels, 1), 1,
++                               (hp.wbh_mel_kernel - 1) / 2, 1);
++        mp = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, mp, L, H)));
++    }
++    mp               = ggml_add(ctx, mp, w.wbh_mel_proj_b);
++    ggml_tensor * hx = ggml_add(ctx, hs, mp);
++    for (size_t j = 0; j < w.wbh_blocks.size(); ++j) {
++        const BoundaryBlock & bb  = w.wbh_blocks[j];
++        const int             dil = hp.wbh_dilations[j];
++        ggml_tensor *         n   = nullptr;
++        if (cfg.metal) {
++            const float   inv_n = 1.0f / (static_cast<float>(H) * static_cast<float>(L));
++            ggml_tensor * mean  = ggml_sum_rows(ctx, ggml_reshape_2d(ctx, ggml_sum_rows(ctx, hx), L, 1));
++            mean                = ggml_scale(ctx, mean, inv_n);
++            ggml_tensor * dx    = ggml_sub(ctx, hx, mean);
++            ggml_tensor * var =
++                ggml_sum_rows(ctx, ggml_reshape_2d(ctx, ggml_sum_rows(ctx, ggml_sqr(ctx, dx)), L, 1));
++            var = ggml_scale_bias(ctx, var, inv_n, hp.wbh_gn_eps);
++            n   = ggml_div(ctx, dx, ggml_sqrt(ctx, var));
++        } else {
++            n = ggml_reshape_3d(ctx, hx, H, L, 1);
++            n = ggml_group_norm(ctx, n, 1, hp.wbh_gn_eps);
++            n = ggml_reshape_2d(ctx, n, H, L);
++        }
++        n               = ggml_add(ctx, ggml_mul(ctx, n, bb.norm_w), bb.norm_b);
++        ggml_tensor * c = nullptr;
++        if (cfg.metal) {
++            c = conv1d_taps(ctx, bb.conv_w, n, dil * (hp.wbh_kernel / 2), dil);
++        } else {
++            ggml_tensor * nt = ggml_cont(ctx, ggml_transpose(ctx, n));
++            c = conf::conv_1d_f32(ctx, bb.conv_w, ggml_reshape_3d(ctx, nt, L, H, 1), 1, dil * (hp.wbh_kernel / 2),
++                                  dil);
++            c = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, c, L, H)));
++        }
++        c  = ggml_add(ctx, c, bb.conv_b);
++        c  = ggml_gelu_erf(ctx, c);
++        c  = linear(c, bb.pw_w, bb.pw_b);
++        hx = ggml_add(ctx, hx, c);
+     }
++    hg.wbh_logits = linear(hx, w.wbh_cls_w, w.wbh_cls_b);
++    ggml_set_output(hg.wbh_logits);
++    ggml_build_forward_expand(hg.graph, hg.wbh_logits);
++    return hg;
+ }
+ 
+ }  // namespace transcribe::cohere_v2
+diff --git a/src/arch/cohere_v2/encoder.h b/src/arch/cohere_v2/encoder.h
+index 5c62c9f..a65335c 100644
+--- a/src/arch/cohere_v2/encoder.h
++++ b/src/arch/cohere_v2/encoder.h
+@@ -54,6 +54,7 @@ struct EncoderGraph {
+ 
+     // Inputs (host-filled after allocation).
+     ggml_tensor *              mel_in    = nullptr;  // [T_mel, n_mels]
++    ggml_tensor *              rope_pos  = nullptr;  // [T_full] i32 (GPU NEOX rope)
+     ggml_tensor *              rope_cos  = nullptr;  // [hd, T_full]
+     ggml_tensor *              rope_sin  = nullptr;  // [hd, T_full]
+     ggml_tensor *              attn_mask = nullptr;  // [T_full, T_full] or null (no padding frame)
+@@ -77,6 +78,38 @@ struct EncoderGraph {
+ 
+ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HParams & hp, const EncoderConfig & cfg);
+ 
++struct PreEncodeGraph {
++    ggml_cgraph *              graph   = nullptr;
++    ggml_tensor *              mel_in  = nullptr;  // [T_mel, n_mels]
++    std::vector<ggml_tensor *> sub_masks;
++    std::vector<int>           sub_valid;
++    ggml_tensor *              pre_out = nullptr;  // [d_model, T_full]
++    int                        T_full  = 0;
++    int                        T_valid = 0;
++};
++
++PreEncodeGraph build_pre_encode_graph(ggml_context *        ctx,
++                                      const Weights &       w,
++                                      const HParams &       hp,
++                                      const EncoderConfig & cfg);
++void           fill_pre_encode_masks(const PreEncodeGraph & pg);
++
++struct HeadsGraph {
++    ggml_cgraph * graph      = nullptr;
++    ggml_tensor * mel_in     = nullptr;  // [T_mel, n_mels]
++    ggml_tensor * ctc_in     = nullptr;  // [d_model, T_full]
++    ggml_tensor * wbh_in     = nullptr;  // [d_model, T_valid]
++    ggml_tensor * ctc_logits = nullptr;  // [n_classes, T_full]
++    ggml_tensor * wbh_logits = nullptr;  // [2, L]
++};
++
++HeadsGraph build_heads_graph(ggml_context *        ctx,
++                             const Weights &       w,
++                             const HParams &       hp,
++                             const EncoderConfig & cfg,
++                             int                   T_full,
++                             int                   T_valid);
++
+ // RoPE tables with torch's f32 semantics (CohereAsrV2*RotaryEmbedding):
+ // inv_freq = 1 / theta ** (arange(0, d, 2) / d), freqs = pos * inv_freq,
+ // emb = cat(freqs, freqs), cos / sin. Row-major [n_pos, d] for positions
+diff --git a/src/arch/cohere_v2/model.cpp b/src/arch/cohere_v2/model.cpp
+index c4386b3..76052b6 100644
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -27,17 +27,25 @@
+ #include "transcribe-mel.h"
+ #include "transcribe-meta.h"
+ #include "weights.h"
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++#include "ane_encoder.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
++#include <deque>
+ #include <fstream>
+ #include <functional>
+ #include <initializer_list>
+ #include <memory>
++#include <mutex>
+ #include <string>
++#include <thread>
+ #include <type_traits>
+ #include <utility>
+ #include <vector>
+@@ -463,6 +471,14 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
+     if (const auto st = pack_weights(*m); st != TRANSCRIBE_OK) {
+         return st;
+     }
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++    if (m->plan.primary_kind == transcribe::BackendKind::Metal) {
++        auto ane = std::make_unique<AneEncoder>();
++        if (ane->init(loader.path(), m->hparams, m->weights)) {
++            m->ane_encoder = std::move(ane);
++        }
++    }
++#endif
+     return TRANSCRIBE_OK;
+ }
+ 
+@@ -744,6 +760,82 @@ transcribe_status encode_piece(CohereV2Session *     s,
+                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
+     }
+     cfg.dw_direct   = cfg.gpu || m->quantized_weights;
++
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++    if (m->ane_encoder && opt.dump == DumpLevel::None && cfg.metal) {
++        const int t_full_est  = subsample_length(T_mel, hp);
++        const int t_valid_est = subsample_length(out.n_mel_valid, hp);
++        if (t_valid_est >= 1 && m->ane_encoder->supports_length(t_full_est)) {
++            if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
++                return st;
++            }
++            if (const auto st = new_compute_ctx(s, 4096, 2048); st != TRANSCRIBE_OK) {
++                return st;
++            }
++            const int64_t  t_enc0 = ggml_time_us();
++            PreEncodeGraph pg     = build_pre_encode_graph(s->compute_ctx, m->weights, hp, cfg);
++            out.T_full            = pg.T_full;
++            out.T_valid           = pg.T_valid;
++            if (const auto st = alloc_and_compute(
++                    s, pg.graph,
++                    [&]() {
++                        ggml_backend_tensor_set(pg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
++                        fill_pre_encode_masks(pg);
++                    },
++                    "pre-encode");
++                st != TRANSCRIBE_OK) {
++                return st;
++            }
++            std::vector<float> pre_out(static_cast<size_t>(hp.enc_d_model) * out.T_full);
++            ggml_backend_tensor_get(pg.pre_out, pre_out.data(), 0, pre_out.size() * sizeof(float));
++
++            std::vector<float> ctc_src, wbh_src;
++            const int64_t t_pre_done = ggml_time_us();
++            if (m->ane_encoder->run(m->weights, hp, pre_out.data(), out.T_full, out.T_valid, opt.heads, opt.long_form,
++                                    out.enc_dec, ctc_src, wbh_src)) {
++                const int64_t t_ane_done = ggml_time_us();
++                if (opt.heads) {
++                    if (const auto st = new_compute_ctx(s, 4096, 2048); st != TRANSCRIBE_OK) {
++                        return st;
++                    }
++                    HeadsGraph hg = build_heads_graph(s->compute_ctx, m->weights, hp, cfg, out.T_full, out.T_valid);
++                    if (const auto st = alloc_and_compute(
++                            s, hg.graph,
++                            [&]() {
++                                ggml_backend_tensor_set(hg.mel_in, s->mel_buf.data(), 0,
++                                                        s->mel_buf.size() * sizeof(float));
++                                ggml_backend_tensor_set(hg.ctc_in, ctc_src.data(), 0, ctc_src.size() * sizeof(float));
++                                ggml_backend_tensor_set(hg.wbh_in, wbh_src.data(), 0, wbh_src.size() * sizeof(float));
++                            },
++                            "enc-heads");
++                        st != TRANSCRIBE_OK) {
++                        return st;
++                    }
++                    out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
++                    ggml_backend_tensor_get(hg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
++                    out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
++                    ggml_backend_tensor_get(hg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
++                } else {
++                    out.ctc.clear();
++                    out.wbh.clear();
++                }
++                const int64_t t_end = ggml_time_us();
++                out.enc_us = t_end - t_enc0;
++                if (std::getenv("ASRB_PROFILE_ANE")) {
++                    log_msg(TRANSCRIBE_LOG_LEVEL_INFO,
++                            "%s: ANE encode T=%d pre=%.2fms ane=%.2fms heads=%.2fms total=%.2fms", kTag, out.T_full,
++                            (t_pre_done - t_enc0) / 1000.0, (t_ane_done - t_pre_done) / 1000.0,
++                            (t_end - t_ane_done) / 1000.0, out.enc_us / 1000.0);
++                }
++                return TRANSCRIBE_OK;
++            }
++            // Fall through to full Metal encoder on any ANE failure.
++            if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
++                return st;
++            }
++        }
++    }
++#endif
+     EncoderGraph eg = build_encoder_graph(s->compute_ctx, m->weights, hp, cfg);
+     out.T_full      = eg.T_full;
+     out.T_valid     = eg.T_valid;
+@@ -852,6 +944,120 @@ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n
+ // No repetition stop (transcribe::stop_on_repetition): the reference
+ // generate() has none, and parity comes first; a looping transcript runs to
+ // the cap and is reported as truncated.
++// One allocator serves cross projections, prefill and all greedy windows.
++// No scheduler splits or host copies between layers on the primary GPU.
++transcribe_status decode_flash(CohereV2Session * s, CohereV2Model * m, const std::vector<const Encoded *> & encs,
++                               const DecodeRequest & req, std::vector<StreamOut> & outs) {
++    const auto & hp = m->hparams;
++    auto & cache = s->batched;
++    auto backend = m->plan.primary;
++    const int B = static_cast<int>(encs.size());
++    const int P = static_cast<int>(req.prompt->size());
++    int T = 0;
++    for (auto * enc : encs) T = std::max(T, enc->T_valid);
++    T = GGML_PAD(T, 32);
++    ggml_backend_sched_reset(s->sched);
++    if (!cache.reserve(backend, hp, B, req.cap, T)) return TRANSCRIBE_ERR_OOM;
++    ggml_gallocr_t alloc = cache.alloc;
++    const auto blocked = ggml_fp32_to_fp16(-INFINITY);
++    std::vector<ggml_fp16_t> mask(T * B, 0);
++    {
++        if (auto st = new_compute_ctx(s, 4096, 1024); st != TRANSCRIBE_OK) return st;
++        auto cg = build_batch_cross(s->compute_ctx, m->weights, hp, cache, B, T);
++        if (!ggml_gallocr_alloc_graph(alloc, cg.graph)) return TRANSCRIBE_ERR_OOM;
++        const size_t stride = T * hp.dec_d_model * sizeof(float);
++        for (int b = 0; b < B; ++b) {
++            const auto & e = *encs[b];
++            const size_t bytes = e.enc_dec.size() * sizeof(float);
++            ggml_backend_tensor_set(cg.enc_in, e.enc_dec.data(), b * stride, bytes);
++            if (bytes < stride) ggml_backend_tensor_memset(cg.enc_in, 0, b * stride + bytes, stride - bytes);
++            std::fill(mask.begin() + b * T + e.T_valid, mask.begin() + (b + 1) * T, blocked);
++        }
++        ggml_backend_tensor_set(cache.mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
++        const auto begin = ggml_time_us();
++        if (ggml_backend_graph_compute(backend, cg.graph) != GGML_STATUS_SUCCESS) return TRANSCRIBE_ERR_BACKEND;
++        if (std::getenv("ASRB_PROFILE_DECODER")) {
++            log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: cross_kv B=%d T=%d %.3f ms", kTag, B, T,
++                    (ggml_time_us() - begin) / 1000.0);
++        }
++    }
++
++    std::vector<DecStream> streams(B);
++    std::vector<int32_t> tokens, pos, result;
++    for (int b = 0; b < B; ++b) tokens.insert(tokens.end(), req.prompt->begin(), req.prompt->end());
++    std::vector<int64_t> rows;
++    std::vector<ggml_fp16_t> causal;
++    DecodeGraph graph;
++    int window = 0;
++    for (int past = 0; past < req.cap;) {
++        if (s->poll_abort()) return TRANSCRIBE_ERR_ABORTED;
++        const int n = past == 0 ? P : 1;
++        if (!graph.graph || past == P || past + n > window) {
++            window = 64;
++            while (window < past + n) window *= 2;
++            window = std::min(window, cache.context);
++            DecodeOptions opt;
++            opt.batch = &cache;
++            opt.frames = T;
++            opt.n_tok = n;
++            opt.static_kv = cache.context;
++            opt.static_window = window;
++            if (auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) return st;
++            graph = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
++            if (!ggml_gallocr_alloc_graph(alloc, graph.graph)) return TRANSCRIBE_ERR_OOM;
++            if (n > 1) {
++                std::vector<ggml_fp16_t> expanded;
++                expanded.reserve(T * n * B);
++                for (int b = 0; b < B; ++b) {
++                    for (int i = 0; i < n; ++i) {
++                        expanded.insert(expanded.end(), mask.begin() + b * T, mask.begin() + (b + 1) * T);
++                    }
++                }
++                ggml_backend_tensor_set(graph.cross_mask, expanded.data(), 0, expanded.size() * sizeof(ggml_fp16_t));
++            }
++            causal.resize(window * n);
++            pos.resize(n * B);
++            rows.resize(n * B);
++            result.resize(n * B);
++        }
++        for (int i = 0; i < n * B; ++i) rows[i] = pos[i] = past + i % n;
++        for (int i = 0; i < n; ++i) {
++            auto first = causal.begin() + i * window;
++            std::fill(first, first + past + i + 1, 0);
++            std::fill(first + past + i + 1, first + window, blocked);
++        }
++        ggml_backend_tensor_set(graph.tokens, tokens.data(), 0, tokens.size() * sizeof(int32_t));
++        ggml_backend_tensor_set(graph.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
++        ggml_backend_tensor_set(graph.rows, rows.data(), 0, rows.size() * sizeof(int64_t));
++        ggml_backend_tensor_set(graph.self_mask, causal.data(), 0, causal.size() * sizeof(ggml_fp16_t));
++        if (ggml_backend_graph_compute(backend, graph.graph) != GGML_STATUS_SUCCESS) return TRANSCRIBE_ERR_BACKEND;
++        ggml_backend_tensor_get(graph.argmax, result.data(), 0, result.size() * sizeof(int32_t));
++        past += n;
++        tokens.assign(B, hp.eos_id);
++        bool more = false;
++        for (int b = 0; b < B; ++b) {
++            auto & out = outs[b];
++            if (out.eos) continue;
++            const int id = result[(b + 1) * n - 1];
++            if (id == hp.eos_id) {
++                out.eos = true;
++                continue;
++            }
++            out.generated.push_back(id);
++            out.truncated = past + 1 >= req.cap;
++            tokens[b] = id;
++            more |= !out.truncated;
++        }
++        if (!more) break;
++    }
++    if (std::getenv("ASRB_PROFILE_DECODER")) {
++        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: KV=%zu graph=%zu encoder_sched=%zu bytes", kTag,
++                ggml_backend_buffer_get_size(cache.buffer), ggml_gallocr_get_buffer_size(alloc, 0),
++                ggml_backend_sched_get_buffer_size(s->sched, backend));
++    }
++    return TRANSCRIBE_OK;
++}
++
+ transcribe_status decode_streams(CohereV2Session *                    s,
+                                  CohereV2Model *                      m,
+                                  const std::vector<const Encoded *> & encs,
+@@ -868,6 +1074,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
+     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+         return st;
+     }
++    if (!primary_is_cpu(m) && req.kv_type == GGML_TYPE_F16 && req.dump == DumpLevel::None) {
++        return decode_flash(s, m, encs, req, outs);
++    }
+     std::vector<DecStream> streams(B);
+     for (int b = 0; b < B; ++b) {
+         KvCache * c = ensure_cache(s, m, static_cast<size_t>(b), req.cap, encs[b]->T_valid, req.kv_type);
+@@ -1251,46 +1460,409 @@ transcribe_status transcribe_one(CohereV2Session * s,
+     bool                     aborted = false;
+     transcribe_status        err     = TRANSCRIBE_OK;
+     int64_t                  mel_us = 0, enc_us = 0, dec_us = 0;
+-    for (size_t ci = 0; ci < spans.size(); ++ci) {
+-        if (s->poll_abort()) {
+-            aborted = true;
+-            break;
+-        }
+-        const ChunkSpan & sp = spans[ci];
+-        PieceResult       pr;
+-        pr.n_mel_valid = static_cast<int>((sp.end - sp.start) / static_cast<size_t>(hp.fe_hop_length));
+-        if (long_form && dump != DumpLevel::None) {
+-            const std::string pfx = "chunk." + std::to_string(ci) + ".";
+-            transcribe::debug::push_name_prefix(pfx.c_str());
++    size_t batch_size = 1;
++    if (spans.size() > 1 && !primary_is_cpu(m) && dump == DumpLevel::None) {
++        batch_size = 16;
++        if (const char * value = transcribe::env::str("ASRB_LONGFORM_BATCH")) {
++            char * end = nullptr;
++            const long parsed = std::strtol(value, &end, 10);
++            if (end != value && !*end) batch_size = std::clamp(parsed, 1L, 32L);
++        }
++    }
++
++#ifdef TRANSCRIBE_COHERE_V2_ANE
++    const bool use_ane_pipeline =
++        spans.size() > 1 && m->ane_encoder && m->plan.primary_kind == transcribe::BackendKind::Metal &&
++        dump == DumpLevel::None && transcribe::env::str("ASRB_NO_PIPELINE") == nullptr;
++    if (use_ane_pipeline) {
++        // Pipelined long-form execution:
++        //   - Main thread exclusively owns Metal GPU (PreEncode, Heads, batched Decode) + CPU mel/align.
++        //   - Dedicated ANE worker thread runs the 48-layer Conformer on Apple Neural Engine concurrently.
++        // Keeping up to kMaxInflight chunks queued before batched Decode ensures the ANE runs at ~100%
++        // utilization while Metal decodes and CPU aligns the previous mini-batch in the ANE's shadow.
++        const bool want_words = rc.want_words();
++        struct PreWork {
++            size_t             span_idx    = 0;
++            int                n_mel_valid = 0;
++            int                T_mel       = 0;
++            int                T_full      = 0;
++            int                T_valid     = 0;
++            int64_t            mel_us      = 0;
++            int64_t            pre_us      = 0;
++            std::vector<float> mel_buf;  // kept only when want_words
++            std::vector<float> pre_out;
++        };
++        struct AneDone {
++            size_t             span_idx    = 0;
++            bool               ok          = false;
++            int                n_mel_valid = 0;
++            int                T_mel       = 0;
++            int                T_full      = 0;
++            int                T_valid     = 0;
++            int64_t            mel_us      = 0;
++            int64_t            enc_us      = 0;
++            std::vector<float> mel_buf;
++            std::vector<float> enc_dec;
++            std::vector<float> ctc_src;
++            std::vector<float> wbh_src;
++        };
++
++        std::mutex              q_mu;
++        std::condition_variable q_cv;
++        std::deque<PreWork>     in_q;
++        std::deque<AneDone>     out_q;
++        bool                    stop_worker = false;
++
++        std::thread ane_worker([&]() {
++            for (;;) {
++                PreWork job;
++                {
++                    std::unique_lock<std::mutex> lk(q_mu);
++                    q_cv.wait(lk, [&]() { return stop_worker || !in_q.empty(); });
++                    if (stop_worker && in_q.empty()) {
++                        break;
++                    }
++                    job = std::move(in_q.front());
++                    in_q.pop_front();
++                }
++                AneDone res;
++                res.span_idx    = job.span_idx;
++                res.n_mel_valid = job.n_mel_valid;
++                res.T_mel       = job.T_mel;
++                res.T_full      = job.T_full;
++                res.T_valid     = job.T_valid;
++                res.mel_us      = job.mel_us;
++                res.mel_buf     = std::move(job.mel_buf);
++                const int64_t t0 = ggml_time_us();
++                res.ok = m->ane_encoder->run(m->weights, hp, job.pre_out.data(), job.T_full, job.T_valid, want_words,
++                                             /*long_form=*/true, res.enc_dec, res.ctc_src, res.wbh_src);
++                res.enc_us = job.pre_us + (ggml_time_us() - t0);
++                {
++                    std::lock_guard<std::mutex> lk(q_mu);
++                    out_q.push_back(std::move(res));
++                }
++                q_cv.notify_all();
++            }
++        });
++        struct WorkerJoin {
++            std::mutex &              mu;
++            std::condition_variable & cv;
++            bool &                    stop;
++            std::thread &             th;
++            ~WorkerJoin() {
++                {
++                    std::lock_guard<std::mutex> lk(mu);
++                    stop = true;
++                }
++                cv.notify_all();
++                if (th.joinable()) th.join();
++            }
++        } join_guard{ q_mu, q_cv, stop_worker, ane_worker };
++
++        EncoderConfig base_cfg;
++        base_cfg.heads      = want_words;
++        base_cfg.dump_level = DumpLevel::None;
++        base_cfg.long_form  = true;
++        base_cfg.metal      = true;
++        base_cfg.gpu        = true;
++        base_cfg.dw_direct  = true;
++
++        size_t next_pre   = 0;
++        size_t inflight   = 0;
++        bool   had_sliver = false;
++
++        auto enqueue_up_to = [&](size_t target_inflight) {
++            while (next_pre < spans.size() && inflight < target_inflight && !aborted && err == TRANSCRIBE_OK) {
++                if (s->poll_abort()) {
++                    aborted = true;
++                    break;
++                }
++                const size_t      idx    = next_pre++;
++                const ChunkSpan & sp     = spans[idx];
++                const size_t      nsamp  = sp.end - sp.start;
++                if (nsamp < static_cast<size_t>(2 * hp.fe_hop_length)) {
++                    if (idx > 0) {
++                        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: skipping %zu-sample long-form piece %zu (too short)",
++                                kTag, nsamp, idx);
++                        had_sliver = true;
++                        continue;
++                    }
++                    err = TRANSCRIBE_ERR_INVALID_ARG;
++                    break;
++                }
++                const int64_t t_m0 = ggml_time_us();
++                int           nm = 0, tm = 0;
++                if (const auto st = m->mel->compute(pcm + sp.start, nsamp, s->mel_buf, nm, tm); st != TRANSCRIBE_OK) {
++                    err = st;
++                    break;
++                }
++                const int64_t m_us   = ggml_time_us() - t_m0;
++                const int     n_mval = static_cast<int>(nsamp / static_cast<size_t>(hp.fe_hop_length));
++                const int     tf_est = subsample_length(tm, hp);
++                const int     tv_est = subsample_length(n_mval, hp);
++                if (tv_est < 1 || !m->ane_encoder->supports_length(tf_est)) {
++                    // Push empty job with ok=false fallback trigger? Simpler: bail out to serial path on next iter.
++                    err = TRANSCRIBE_ERR_INVALID_ARG;
++                    break;
++                }
++                if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
++                    err = st;
++                    break;
++                }
++                if (const auto st = new_compute_ctx(s, 4096, 2048); st != TRANSCRIBE_OK) {
++                    err = st;
++                    break;
++                }
++                EncoderConfig cfg = base_cfg;
++                cfg.n_mel_frames  = tm;
++                cfg.n_mel_valid   = n_mval;
++                const int64_t  t_p0 = ggml_time_us();
++                PreEncodeGraph pg   = build_pre_encode_graph(s->compute_ctx, m->weights, hp, cfg);
++                if (const auto st = alloc_and_compute(
++                        s, pg.graph,
++                        [&]() {
++                            ggml_backend_tensor_set(pg.mel_in, s->mel_buf.data(), 0,
++                                                    s->mel_buf.size() * sizeof(float));
++                            fill_pre_encode_masks(pg);
++                        },
++                        "pre-encode");
++                    st != TRANSCRIBE_OK) {
++                    err = st;
++                    break;
++                }
++                PreWork pw;
++                pw.span_idx    = idx;
++                pw.n_mel_valid = n_mval;
++                pw.T_mel       = tm;
++                pw.T_full      = pg.T_full;
++                pw.T_valid     = pg.T_valid;
++                pw.mel_us      = m_us;
++                pw.pre_out.resize(static_cast<size_t>(hp.enc_d_model) * pg.T_full);
++                ggml_backend_tensor_get(pg.pre_out, pw.pre_out.data(), 0, pw.pre_out.size() * sizeof(float));
++                pw.pre_us = ggml_time_us() - t_p0;
++                if (want_words) {
++                    pw.mel_buf = s->mel_buf;
++                }
++                {
++                    std::lock_guard<std::mutex> lk(q_mu);
++                    in_q.push_back(std::move(pw));
++                }
++                q_cv.notify_one();
++                ++inflight;
++            }
++        };
++
++        auto flush_batch = [&](std::vector<Encoded> & batch_encs, std::vector<PieceResult> & batch_pending) {
++            if (batch_encs.empty()) {
++                return;
++            }
++            // Before invoking Metal decode, pre-queue up to 8 chunks for ANE so ANE stays 100% busy
++            // while Metal decodes and CPU aligns this mini-batch.
++            enqueue_up_to(8);
++            std::vector<const Encoded *> inputs;
++            inputs.reserve(batch_encs.size());
++            for (const auto & e : batch_encs) {
++                inputs.push_back(&e);
++            }
++            const int64_t          t_dec0 = ggml_time_us();
++            std::vector<StreamOut> outs;
++            DecodeRequest          dr;
++            dr.prompt    = &rc.prompt;
++            dr.cap       = rc.cap;
++            dr.kv_type   = rc.kv_type;
++            dr.dump      = DumpLevel::None;
++            dr.long_form = true;
++            const auto st = decode_streams(s, m, inputs, dr, outs);
++            for (size_t b = 0; b < batch_pending.size(); ++b) {
++                auto & pr = batch_pending[b];
++                if (b < outs.size()) {
++                    pr.text      = m->text.decode(outs[b].generated.data(), outs[b].generated.size());
++                    pr.truncated = outs[b].truncated;
++                }
++            }
++            if (st == TRANSCRIBE_OK && want_words) {
++                const size_t n_items   = batch_pending.size();
++                const size_t n_workers = std::min<size_t>(std::max(1, s->n_threads), n_items);
++                if (n_workers <= 1) {
++                    for (size_t b = 0; b < n_items; ++b) {
++                        align_piece(m, rc, batch_encs[b], false, batch_pending[b]);
++                    }
++                } else {
++                    std::vector<std::thread> workers;
++                    workers.reserve(n_workers);
++                    for (size_t w_idx = 0; w_idx < n_workers; ++w_idx) {
++                        workers.emplace_back([&, w_idx]() {
++                            for (size_t b = w_idx; b < n_items; b += n_workers) {
++                                align_piece(m, rc, batch_encs[b], false, batch_pending[b]);
++                            }
++                        });
++                    }
++                    for (auto & th : workers) th.join();
++                }
++            }
++            for (auto & pr : batch_pending) {
++                pieces.push_back(std::move(pr));
++            }
++            dec_us += ggml_time_us() - t_dec0;
++            batch_encs.clear();
++            batch_pending.clear();
++            if (st == TRANSCRIBE_ERR_ABORTED) {
++                aborted = true;
++            } else if (st != TRANSCRIBE_OK) {
++                err = st;
++            }
++        };
++
++        std::vector<Encoded>     batch_encs;
++        std::vector<PieceResult> batch_pending;
++        batch_encs.reserve(batch_size);
++        batch_pending.reserve(batch_size);
++
++        // Prime ANE immediately with the first 2 chunks.
++        enqueue_up_to(2);
++
++        while (inflight > 0 && !aborted && err == TRANSCRIBE_OK) {
++            // Keep at least 2 chunks queued for ANE while waiting on the front result.
++            enqueue_up_to(2);
++            AneDone done;
++            {
++                std::unique_lock<std::mutex> lk(q_mu);
++                q_cv.wait(lk, [&]() { return !out_q.empty(); });
++                done = std::move(out_q.front());
++                out_q.pop_front();
++            }
++            --inflight;
++
++            // Keep ANE fed before running Metal Heads for this chunk.
++            enqueue_up_to(2);
++
++            Encoded enc;
++            enc.n_mel_valid = done.n_mel_valid;
++            enc.T_full      = done.T_full;
++            enc.T_valid     = done.T_valid;
++            enc.mel_us      = done.mel_us;
++            enc.enc_us      = done.enc_us;
++
++            if (!done.ok) {
++                // ANE failed for this chunk: fall back to full Metal encode_piece.
++                const ChunkSpan & sp = spans[done.span_idx];
++                EncodeOptions     eo;
++                eo.heads     = want_words;
++                eo.dump      = DumpLevel::None;
++                eo.long_form = true;
++                if (const auto st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
++                    st != TRANSCRIBE_OK) {
++                    err = st;
++                    break;
++                }
++            } else {
++                enc.enc_dec = std::move(done.enc_dec);
++                if (want_words) {
++                    const int64_t t_h0 = ggml_time_us();
++                    if (const auto st = new_compute_ctx(s, 4096, 2048); st != TRANSCRIBE_OK) {
++                        err = st;
++                        break;
++                    }
++                    EncoderConfig cfg = base_cfg;
++                    cfg.n_mel_frames  = done.T_mel;
++                    cfg.n_mel_valid   = done.n_mel_valid;
++                    HeadsGraph hg = build_heads_graph(s->compute_ctx, m->weights, hp, cfg, done.T_full, done.T_valid);
++                    if (const auto st = alloc_and_compute(
++                            s, hg.graph,
++                            [&]() {
++                                ggml_backend_tensor_set(hg.mel_in, done.mel_buf.data(), 0,
++                                                        done.mel_buf.size() * sizeof(float));
++                                ggml_backend_tensor_set(hg.ctc_in, done.ctc_src.data(), 0,
++                                                        done.ctc_src.size() * sizeof(float));
++                                ggml_backend_tensor_set(hg.wbh_in, done.wbh_src.data(), 0,
++                                                        done.wbh_src.size() * sizeof(float));
++                            },
++                            "enc-heads");
++                        st != TRANSCRIBE_OK) {
++                        err = st;
++                        break;
++                    }
++                    enc.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * done.T_full);
++                    ggml_backend_tensor_get(hg.ctc_logits, enc.ctc.data(), 0, enc.ctc.size() * sizeof(float));
++                    enc.wbh.resize(static_cast<size_t>(2) * done.n_mel_valid);
++                    ggml_backend_tensor_get(hg.wbh_logits, enc.wbh.data(), 0, enc.wbh.size() * sizeof(float));
++                    enc.enc_us += ggml_time_us() - t_h0;
++                }
++            }
++            mel_us += enc.mel_us;
++            enc_us += enc.enc_us;
++
++            PieceResult pr;
++            pr.n_mel_valid = done.n_mel_valid;
++            batch_encs.push_back(std::move(enc));
++            batch_pending.push_back(std::move(pr));
++
++            if (batch_encs.size() >= batch_size) {
++                flush_batch(batch_encs, batch_pending);
++            }
+         }
+-        Encoded       enc;
+-        EncodeOptions eo;
+-        eo.heads             = rc.want_words() || (dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
+-        eo.dump              = dump;
+-        eo.long_form         = long_form;
+-        eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
+-        transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+-        if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
+-            // A trailing sliver shorter than two mel frames: nothing to
+-            // transcribe (the reference would feed NaN features).
+-            log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: skipping %zu-sample long-form piece %zu (too short)", kTag,
+-                    static_cast<size_t>(sp.end - sp.start), ci);
+-            pieces.push_back(pr);
+-            if (long_form && dump != DumpLevel::None) {
+-                transcribe::debug::pop_name_prefix();
++        if (!aborted && err == TRANSCRIBE_OK) {
++            flush_batch(batch_encs, batch_pending);
++            if (had_sliver) {
++                pieces.emplace_back();
+             }
+-            continue;
+         }
+-        if (st != TRANSCRIBE_OK) {
++    } else
++#endif
++    for (size_t ci = 0; ci < spans.size() && !aborted && err == TRANSCRIBE_OK;) {
++        const size_t end = std::min(spans.size(), ci + batch_size);
++        std::vector<Encoded> encoded(end - ci);
++        std::vector<const Encoded *> inputs;
++        std::vector<PieceResult> pending;
++        bool sliver = false;
++        for (; ci < end; ++ci) {
++            if (s->poll_abort()) {
++                aborted = true;
++                break;
++            }
++            const ChunkSpan & sp = spans[ci];
++            PieceResult       pr;
++            pr.n_mel_valid = static_cast<int>((sp.end - sp.start) / static_cast<size_t>(hp.fe_hop_length));
+             if (long_form && dump != DumpLevel::None) {
+-                transcribe::debug::pop_name_prefix();
++                const std::string pfx = "chunk." + std::to_string(ci) + ".";
++                transcribe::debug::push_name_prefix(pfx.c_str());
+             }
+-            err = st;
++            Encoded & enc = encoded[inputs.size()];
++            EncodeOptions eo;
++            eo.heads             = rc.want_words() || (dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
++            eo.dump              = dump;
++            eo.long_form         = long_form;
++            eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
++            transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
++            if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && ci > 0) {
++                // A trailing sliver shorter than two mel frames: nothing to
++                // transcribe (the reference would feed NaN features).
++                log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: skipping %zu-sample long-form piece %zu (too short)", kTag,
++                        static_cast<size_t>(sp.end - sp.start), ci);
++                sliver = true;
++                if (long_form && dump != DumpLevel::None) {
++                    transcribe::debug::pop_name_prefix();
++                }
++                continue;
++            }
++            if (st != TRANSCRIBE_OK) {
++                if (long_form && dump != DumpLevel::None) {
++                    transcribe::debug::pop_name_prefix();
++                }
++                err = st;
++                break;
++            }
++            mel_us += enc.mel_us;
++            enc_us += enc.enc_us;
++
++            inputs.push_back(&enc);
++            pending.push_back(std::move(pr));
++        }
++        if (aborted) break;
++        if (inputs.empty()) {
++            if (sliver) pieces.emplace_back();
+             break;
+         }
+-        mel_us += enc.mel_us;
+-        enc_us += enc.enc_us;
+-
+         const int64_t          t_dec0 = ggml_time_us();
+         std::vector<StreamOut> outs;
+         DecodeRequest          dr;
+@@ -1299,19 +1871,43 @@ transcribe_status transcribe_one(CohereV2Session * s,
+         dr.kv_type   = rc.kv_type;
+         dr.dump      = dump;
+         dr.long_form = long_form;
+-        st           = decode_streams(s, m, { &enc }, dr, outs);
+-        if (!outs.empty()) {
+-            pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+-            pr.truncated = outs[0].truncated;
++        const auto st = decode_streams(s, m, inputs, dr, outs);
++        for (size_t b = 0; b < pending.size(); ++b) {
++            auto & pr = pending[b];
++            if (b < outs.size()) {
++                pr.text = m->text.decode(outs[b].generated.data(), outs[b].generated.size());
++                pr.truncated = outs[b].truncated;
++            }
+         }
+         if (st == TRANSCRIBE_OK && rc.want_words()) {
+-            align_piece(m, rc, enc, !long_form && dump >= DumpLevel::Light, pr);
++            const bool do_dump = !long_form && dump >= DumpLevel::Light;
++            const size_t n_items = pending.size();
++            const size_t n_workers = do_dump ? 1 : std::min<size_t>(std::max(1, s->n_threads), n_items);
++            if (n_workers <= 1) {
++                for (size_t b = 0; b < n_items; ++b) {
++                    align_piece(m, rc, *inputs[b], do_dump, pending[b]);
++                }
++            } else {
++                std::vector<std::thread> workers;
++                workers.reserve(n_workers);
++                for (size_t w_idx = 0; w_idx < n_workers; ++w_idx) {
++                    workers.emplace_back([&, w_idx]() {
++                        for (size_t b = w_idx; b < n_items; b += n_workers) {
++                            align_piece(m, rc, *inputs[b], false, pending[b]);
++                        }
++                    });
++                }
++                for (auto & th : workers) th.join();
++            }
++        }
++        for (size_t b = 0; b < pending.size(); ++b) {
++            pieces.push_back(std::move(pending[b]));
+         }
++        if (sliver) pieces.emplace_back();
+         dec_us += ggml_time_us() - t_dec0;
+         if (long_form && dump != DumpLevel::None) {
+             transcribe::debug::pop_name_prefix();
+         }
+-        pieces.push_back(std::move(pr));
+         if (st == TRANSCRIBE_ERR_ABORTED) {
+             aborted = true;
+             break;
+diff --git a/src/arch/sortformer/model.cpp b/src/arch/sortformer/model.cpp
+index fc39342..623840c 100644
+--- a/src/arch/sortformer/model.cpp
++++ b/src/arch/sortformer/model.cpp
+@@ -12,6 +12,9 @@
+ #include "ggml.h"
+ #include "gguf.h"
+ #include "sortformer.h"
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++#include "ane_sortformer.h"
++#endif
+ #include "transcribe-abi.h"
+ #include "transcribe-arch.h"
+ #include "transcribe-backend.h"
+@@ -247,7 +250,7 @@ transcribe_status fuse_conformer_bn_core(std::vector<pk::ParakeetBlock> & blocks
+ }
+ 
+ transcribe_status fuse_conformer_bn(SortformerModel & m) {
+-    return fuse_conformer_bn_core(m.conformer.blocks, m.conformer_hp.enc_d_model, m.plan.scheduler_list.back(),
++    return fuse_conformer_bn_core(m.conformer.blocks, m.conformer_hp.enc_d_model, m.plan.primary,
+                                   &m.bn_fused_ctx, &m.bn_fused_buffer);
+ }
+ 
+@@ -271,9 +274,8 @@ ggml_tensor * linear(ggml_context * ctx, ggml_tensor * W, ggml_tensor * x, ggml_
+ // One post-LN Transformer encoder block (no positional encoding, full
+ // attention). x ne = [d, T].
+ ggml_tensor * tf_block(ggml_context * ctx, const SortformerTfBlock & b, ggml_tensor * x, int d, int n_head, int T) {
+-    const int   head_dim   = d / n_head;
+-    const float attn_scale = std::sqrt(std::sqrt(static_cast<float>(head_dim)));
+-    const float inv_scale  = 1.0f / attn_scale;
++    const int   head_dim = d / n_head;
++    const float scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+ 
+     ggml_tensor * residual = x;
+ 
+@@ -281,21 +283,17 @@ ggml_tensor * tf_block(ggml_context * ctx, const SortformerTfBlock & b, ggml_ten
+     ggml_tensor * k = linear(ctx, b.attn_k_w, x, b.attn_k_b);
+     ggml_tensor * v = linear(ctx, b.attn_v_w, x, b.attn_v_b);
+ 
+-    q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q, head_dim, n_head, T), 0, 2, 1, 3));  // [hd,T,H]
+-    k = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k, head_dim, n_head, T), 0, 2, 1, 3));  // [hd,T,H]
+-    v = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v, head_dim, n_head, T), 0, 2, 1, 3));  // [hd,T,H]
++    q = ggml_permute(ctx, ggml_reshape_3d(ctx, q, head_dim, n_head, T), 0, 2, 1, 3);  // [hd,T,H]
++    k = ggml_permute(ctx, ggml_reshape_3d(ctx, k, head_dim, n_head, T), 0, 2, 1, 3);  // [hd,T,H]
++    v = ggml_reshape_3d(ctx, v, head_dim, n_head, T);                                 // [hd,H,T]
+ 
+-    // NeMo pre-divides q and k by sqrt(sqrt(head_dim)); scores = q.k^T / sqrt(head_dim).
+-    q = ggml_scale(ctx, q, inv_scale);
+-    k = ggml_scale(ctx, k, inv_scale);
++    ggml_tensor * kq = ggml_mul_mat(ctx, k, q);                                       // [T_k, T_q, H]
++    kq               = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);              // softmax over keys (ne0)
+ 
+-    ggml_tensor * kq = ggml_mul_mat(ctx, k, q);                                      // [T_k, T_q, H]
+-    kq               = ggml_soft_max(ctx, kq);                                       // softmax over keys (ne0)
+-
+-    ggml_tensor * v_t     = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));        // [T, hd, H]
+-    ggml_tensor * ctx_out = ggml_mul_mat(ctx, v_t, kq);                              // [hd, T_q, H]
+-    ctx_out               = ggml_cont(ctx, ggml_permute(ctx, ctx_out, 0, 2, 1, 3));  // [hd, H, T]
+-    ctx_out               = ggml_reshape_2d(ctx, ctx_out, d, T);                     // [d, T]
++    ggml_tensor * v_t     = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));         // [T, hd, H]
++    ggml_tensor * ctx_out = ggml_mul_mat(ctx, v_t, kq);                               // [hd, T_q, H]
++    ctx_out               = ggml_cont(ctx, ggml_permute(ctx, ctx_out, 0, 2, 1, 3));   // [hd, H, T]
++    ctx_out               = ggml_reshape_2d(ctx, ctx_out, d, T);                      // [d, T]
+ 
+     ggml_tensor * attn_out = linear(ctx, b.attn_o_w, ctx_out, b.attn_o_b);
+ 
+@@ -327,10 +325,8 @@ conf::ConvPolicy sf_conv_policy(const char * backend) {
+     // Parakeet block/pre_encode depthwise defaults (encoder.cpp:50-66).
+     policy.direct_dw_in_block = conf::resolve_conv_direct("TRANSCRIBE_CONV_DIRECT_DW", "TRANSCRIBE_CONV_NO_DIRECT_DW",
+                                                           /*backend_default=*/true);
+-    const bool is_metal =
+-        backend != nullptr && (std::strstr(backend, "Metal") != nullptr || std::strstr(backend, "metal") != nullptr);
+     policy.direct_dw_in_pre_encode = conf::resolve_conv_direct(
+-        "TRANSCRIBE_CONV_DIRECT_DW", "TRANSCRIBE_CONV_NO_DIRECT_DW", /*backend_default=*/!is_metal);
++        "TRANSCRIBE_CONV_DIRECT_DW", "TRANSCRIBE_CONV_NO_DIRECT_DW", /*backend_default=*/true);
+     policy.causal_pre_encode = false;  // NEST offline subsample (Regular att)
+     return policy;
+ }
+@@ -612,6 +608,15 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
+         return st;
+     }
+ 
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++    if (m->plan.primary_kind == transcribe::BackendKind::Metal) {
++        auto ane = std::make_unique<AneSortformer>();
++        if (ane->init(loader.path(), m->hparams, m->conformer_hp, m->conformer, m->weights)) {
++            m->ane = std::move(ane);
++        }
++    }
++#endif
++
+     return TRANSCRIBE_OK;
+ }
+ 
+@@ -872,47 +877,59 @@ transcribe_status diar_stream_advance(DiarStreamScratch &            sc,
+         }
+         const int M = g.win_hi - g.win_lo;
+ 
+-        if (sc.compute_ctx != nullptr) {
+-            ggml_free(sc.compute_ctx);
+-            sc.compute_ctx = nullptr;
+-        }
+-        {
++        transcribe::debug::push_name_prefix("stream.chunk");
++        copy_mel_window(mel, g.win_lo, g.win_hi, sc.chunk_mel_buf);
++
++        auto ensure_ctx = [&]() -> ggml_context * {
++            if (sc.compute_ctx != nullptr) {
++                ggml_free(sc.compute_ctx);
++                sc.compute_ctx = nullptr;
++            }
+             ggml_init_params ip{};
+             ip.mem_size    = 32 * 1024 * 1024;
+             ip.mem_buffer  = nullptr;
+             ip.no_alloc    = true;
+             sc.compute_ctx = ggml_init(ip);
+-            if (sc.compute_ctx == nullptr) {
+-                return TRANSCRIBE_ERR_OOM;
+-            }
+-        }
+-        ggml_context * ctx = sc.compute_ctx;
+-        transcribe::debug::push_name_prefix("stream.chunk");
++            return sc.compute_ctx;
++        };
+ 
+         // ---- Graph A: pre_encode over the mel window ----
+-        PreEncodeBuild A = build_pre_encode_graph(ctx, chp, conformer.pre_encode, backend, M);
+-        if (A.graph == nullptr) {
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_GGUF;
++        int  T_diar = 0;
++        bool pre_ok = false;
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++        if (sc.ane != nullptr && !transcribe::debug::enabled()) {
++            pre_ok = sc.ane->run_pre_encode(chp, conformer.pre_encode, sc.chunk_mel_buf.data(), M, sc.chunk_embs_host,
++                                            T_diar);
+         }
+-        int T_diar = static_cast<int>(A.out->ne[1]);
+-
+-        copy_mel_window(mel, g.win_lo, g.win_hi, sc.chunk_mel_buf);
++#endif
++        if (!pre_ok) {
++            ggml_context * ctx = ensure_ctx();
++            if (ctx == nullptr) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_OOM;
++            }
++            PreEncodeBuild A = build_pre_encode_graph(ctx, chp, conformer.pre_encode, backend, M);
++            if (A.graph == nullptr) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_GGUF;
++            }
++            T_diar = static_cast<int>(A.out->ne[1]);
+ 
+-        ggml_backend_sched_reset(sched);
+-        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(sched, A.graph, "sortformer")) {
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_OOM;
+-        }
+-        ggml_backend_tensor_set(A.mel_in, sc.chunk_mel_buf.data(), 0, sc.chunk_mel_buf.size() * sizeof(float));
+-        transcribe::configure_sched_n_threads(sched, n_threads);
+-        if (ggml_backend_sched_graph_compute(sched, A.graph) != GGML_STATUS_SUCCESS) {
+-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "sortformer streaming: pre_encode compute failed");
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_BACKEND;
++            ggml_backend_sched_reset(sched);
++            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(sched, A.graph, "sortformer")) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_OOM;
++            }
++            ggml_backend_tensor_set(A.mel_in, sc.chunk_mel_buf.data(), 0, sc.chunk_mel_buf.size() * sizeof(float));
++            transcribe::configure_sched_n_threads(sched, n_threads);
++            if (ggml_backend_sched_graph_compute(sched, A.graph) != GGML_STATUS_SUCCESS) {
++                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "sortformer streaming: pre_encode compute failed");
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_BACKEND;
++            }
++            sc.chunk_embs_host.resize(static_cast<size_t>(T_diar) * ed);
++            ggml_backend_tensor_get(A.out, sc.chunk_embs_host.data(), 0, sc.chunk_embs_host.size() * sizeof(float));
+         }
+-        sc.chunk_embs_host.resize(static_cast<size_t>(T_diar) * ed);
+-        ggml_backend_tensor_get(A.out, sc.chunk_embs_host.data(), 0, sc.chunk_embs_host.size() * sizeof(float));
+ 
+         // External cadence: discard the duplicated / partially-contexted
+         // pre-encode outputs (NeMo drop_extra_pre_encoded, applied right
+@@ -943,28 +960,47 @@ transcribe_status diar_stream_advance(DiarStreamScratch &            sc,
+                   sc.concat_host.begin() + static_cast<size_t>(S + F) * ed);
+ 
+         // ---- Graph B: xscale + 17 blocks + proj + 18 tf + head ----
+-        StreamInferBuild B = build_stream_infer_graph(ctx, hp, chp, conformer, w, backend, T_concat);
+-        if (B.graph == nullptr) {
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_GGUF;
++        bool infer_ok = false;
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++        if (sc.ane != nullptr && !transcribe::debug::enabled()) {
++            infer_ok = sc.ane->run_infer(hp, chp, conformer, w, sc.concat_host.data(), T_concat, sc.stream_preds_host);
+         }
+-        fill_rel_pos_emb(sc.pos_buf, sc.pos_div_term, 2 * T_concat - 1, ed);
++#endif
++        if (!infer_ok) {
++            ggml_context * ctx = ensure_ctx();
++            if (ctx == nullptr) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_OOM;
++            }
++            StreamInferBuild B = build_stream_infer_graph(ctx, hp, chp, conformer, w, backend, T_concat);
++            if (B.graph == nullptr) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_GGUF;
++            }
++            const int pos_len = 2 * T_concat - 1;
++            if (sc.pos_cached_len != pos_len || sc.pos_cached_dim != ed) {
++                fill_rel_pos_emb(sc.pos_buf, sc.pos_div_term, pos_len, ed);
++                sc.pos_cached_len = pos_len;
++                sc.pos_cached_dim = ed;
++            }
+ 
+-        ggml_backend_sched_reset(sched);
+-        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(sched, B.graph, "sortformer")) {
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_OOM;
+-        }
+-        ggml_backend_tensor_set(B.concat_in, sc.concat_host.data(), 0, sc.concat_host.size() * sizeof(float));
+-        ggml_backend_tensor_set(B.pos_emb_in, sc.pos_buf.data(), 0, sc.pos_buf.size() * sizeof(float));
+-        transcribe::configure_sched_n_threads(sched, n_threads);
+-        if (ggml_backend_sched_graph_compute(sched, B.graph) != GGML_STATUS_SUCCESS) {
+-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "sortformer streaming: infer compute failed");
+-            transcribe::debug::pop_name_prefix();
+-            return TRANSCRIBE_ERR_BACKEND;
++            ggml_backend_sched_reset(sched);
++            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(sched, B.graph, "sortformer")) {
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_OOM;
++            }
++            ggml_backend_tensor_set(B.concat_in, sc.concat_host.data(), 0, sc.concat_host.size() * sizeof(float));
++            ggml_backend_tensor_set(B.pos_emb_in, sc.pos_buf.data(), 0, sc.pos_buf.size() * sizeof(float));
++            transcribe::configure_sched_n_threads(sched, n_threads);
++            if (ggml_backend_sched_graph_compute(sched, B.graph) != GGML_STATUS_SUCCESS) {
++                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "sortformer streaming: infer compute failed");
++                transcribe::debug::pop_name_prefix();
++                return TRANSCRIBE_ERR_BACKEND;
++            }
++            sc.stream_preds_host.resize(static_cast<size_t>(T_concat) * n_spk);
++            ggml_backend_tensor_get(B.preds, sc.stream_preds_host.data(), 0,
++                                    sc.stream_preds_host.size() * sizeof(float));
+         }
+-        sc.stream_preds_host.resize(static_cast<size_t>(T_concat) * n_spk);
+-        ggml_backend_tensor_get(B.preds, sc.stream_preds_host.data(), 0, sc.stream_preds_host.size() * sizeof(float));
+ 
+         transcribe::debug::pop_name_prefix();
+ 
+@@ -1018,7 +1054,13 @@ static transcribe_status run_streaming(SortformerSession *          pc,
+         return st;
+     }
+ 
+-    const int64_t           t_stream_start = ggml_time_us();
++    const int64_t t_stream_start = ggml_time_us();
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++    pc->scratch.ane = pm->ane.get();
++    if (pc->scratch.ane != nullptr) {
++        pc->scratch.ane->begin_recording();
++    }
++#endif
+     const transcribe_status st = run_diar_streaming_core(pc->scratch, pm->hparams, pm->conformer_hp, pm->conformer,
+                                                          pm->weights, pm->backend.c_str(), pc->sched, pc->n_threads, P,
+                                                          pc->mel_buf.data(), mel_n_mels, mel_n_frames, pc);
+diff --git a/src/arch/sortformer/sortformer.h b/src/arch/sortformer/sortformer.h
+index 3ea096b..5b8b59b 100644
+--- a/src/arch/sortformer/sortformer.h
++++ b/src/arch/sortformer/sortformer.h
+@@ -38,6 +38,10 @@ typedef struct ggml_backend_sched *  ggml_backend_sched_t;
+ 
+ namespace transcribe::sortformer {
+ 
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++class AneSortformer;
++#endif
++
+ // Concrete model. Owns ctx_meta (every weight tensor's data buffer);
+ // the destructor frees it, invalidating every borrowed ggml_tensor* in
+ // `conformer` / `weights`.
+@@ -64,6 +68,10 @@ struct SortformerModel final : public transcribe_model {
+     // Mel front-end, constructed once at load() from hparams.
+     std::optional<transcribe::MelFrontend> mel;
+ 
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++    std::unique_ptr<AneSortformer> ane;
++#endif
++
+     SortformerModel() = default;
+     ~SortformerModel() override;
+ 
+@@ -170,6 +178,11 @@ struct DiarStreamScratch {
+     ggml_context *     compute_ctx = nullptr;
+     std::vector<float> pos_buf;
+     std::vector<float> pos_div_term;
++    int                pos_cached_len = 0;
++    int                pos_cached_dim = 0;
++#ifdef TRANSCRIBE_SORTFORMER_ANE
++    AneSortformer *    ane            = nullptr;
++#endif
+ 
+     // Streaming scratch (AOSC/FIFO path).
+     SortformerStreamState stream;
+diff --git a/src/conformer/conformer.cpp b/src/conformer/conformer.cpp
+index c4a3e1a..a9c7522 100644
+--- a/src/conformer/conformer.cpp
++++ b/src/conformer/conformer.cpp
+@@ -843,7 +843,8 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
+     // matmul for each head. Build and narrow those one head at a time so
+     // the allocator never needs the [2*T-1, T, H] F32 result at once.
+     // Masked/local cases retain the common path below.
+-    const bool    split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr;
++    const bool split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr &&
++                                  (static_cast<int64_t>(pos_len) * T_q * n_head > 32LL * 1024 * 1024);
+     ggml_tensor * matrix_bd        = nullptr;
+     if (split_flash_mask) {
+         for (int h = 0; h < n_head; ++h) {
+@@ -1281,13 +1282,32 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
+         x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s2 : nullptr, "pre_encode.valid_mask.s2");
+     }
+ 
++    // Fast 1x1 pointwise conv for N==1: avoids Metal's slow 2D im2col (~16-90ms).
++    auto pointwise_2d_n1 = [&](ggml_tensor * w, ggml_tensor * inp) -> ggml_tensor * {
++        const int64_t W  = inp->ne[0];
++        const int64_t H  = inp->ne[1];
++        const int64_t C  = inp->ne[2];
++        const int64_t OC = w->ne[3];
++        ggml_tensor * t  = ggml_cont(ctx, ggml_permute(ctx, inp, 1, 2, 0, 3));  // [C, W, H]
++        ggml_tensor * r  = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, t, C, W * H),
++                                        ggml_reshape_2d(ctx, w, C, OC));        // [W*H, OC]
++        if (w->type == GGML_TYPE_F16) {
++            ggml_prec_set_acc(r, GGML_PREC_F32);
++        }
++        return ggml_reshape_4d(ctx, r, W, H, OC, 1);
++    };
++
+     // conv3 (pointwise: channels -> channels, k=1 s=1 p=0)
+-    x = policy.pre_encode_f32_pointwise ?
+-            conv_2d_f32(ctx, pe.conv3_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
+-            ggml_conv_2d(ctx, pe.conv3_w, x,
+-                         /*s0=*/1, /*s1=*/1,
+-                         /*p0=*/0, /*p1=*/0,
+-                         /*d0=*/1, /*d1=*/1);
++    if (pe_batch == 1 && pe.conv3_w->ne[0] == 1 && pe.conv3_w->ne[1] == 1) {
++        x = pointwise_2d_n1(pe.conv3_w, x);
++    } else {
++        x = policy.pre_encode_f32_pointwise ?
++                conv_2d_f32(ctx, pe.conv3_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
++                ggml_conv_2d(ctx, pe.conv3_w, x,
++                             /*s0=*/1, /*s1=*/1,
++                             /*p0=*/0, /*p1=*/0,
++                             /*d0=*/1, /*d1=*/1);
++    }
+     x = add_conv_bias(ctx, x, pe.conv3_b);
+     x = name_prefixed(x, name_prefix, "conv3");
+     x = ggml_relu(ctx, x);
+@@ -1317,12 +1337,16 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
+         x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s3 : nullptr, "pre_encode.valid_mask.s3");
+     }
+ 
+-    x = policy.pre_encode_f32_pointwise ?
+-            conv_2d_f32(ctx, pe.conv6_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
+-            ggml_conv_2d(ctx, pe.conv6_w, x,
+-                         /*s0=*/1, /*s1=*/1,
+-                         /*p0=*/0, /*p1=*/0,
+-                         /*d0=*/1, /*d1=*/1);
++    if (pe_batch == 1 && pe.conv6_w->ne[0] == 1 && pe.conv6_w->ne[1] == 1) {
++        x = pointwise_2d_n1(pe.conv6_w, x);
++    } else {
++        x = policy.pre_encode_f32_pointwise ?
++                conv_2d_f32(ctx, pe.conv6_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
++                ggml_conv_2d(ctx, pe.conv6_w, x,
++                             /*s0=*/1, /*s1=*/1,
++                             /*p0=*/0, /*p1=*/0,
++                             /*d0=*/1, /*d1=*/1);
++    }
+     x = add_conv_bias(ctx, x, pe.conv6_b);
+     x = name_prefixed(x, name_prefix, "conv6");
+     x = ggml_relu(ctx, x);

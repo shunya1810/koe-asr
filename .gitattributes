@@ -1,0 +1,2 @@
+# Keep the exact Git diff, including space-prefixed empty context lines.
+patches/*.patch -text -whitespace

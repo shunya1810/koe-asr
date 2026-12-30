@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>文字起こし · koe-asr</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/ui.css" />
+    <script src="/speakers.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="topbar">
+        <span class="brand"
+          ><img width="26" height="26" src="/mark.svg" alt="" />koe-asr</span
+        >
+        <div class="tabs">
+          <button class="tab active" id="tabFile" aria-pressed="true">
+            <b data-icon="file"></b>ファイル
+          </button>
+          <button class="tab" id="tabMic" aria-pressed="false">
+            <b data-icon="mic"></b>マイク録音
+          </button>
+        </div>
+        <div class="actions">
+          <button class="subtle" id="historyBtn" aria-label="履歴を開く">
+            <b data-icon="history"></b>履歴
+          </button>
+          <button class="icon" id="settingsBtn" title="設定" aria-label="設定">
+            <b data-icon="settings"></b>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <button class="secondary" id="newBtn" hidden>
+          <b data-icon="plus"></b>新規作成
+        </button>
+      <div id="notice" hidden role="alert"></div>
+      <section id="form" class="panel">
+        <input
+          id="upload"
+          type="file"
+          accept="audio/*,video/*,.m4a,.qta,.mp4,.wav,.mp3,.flac,.webm,.ogg,.mov"
+          hidden
+        />
+        <div id="drop" class="drop">
+          <div class="wavepic">
+            <svg id="bars" viewBox="0 0 430 104" aria-hidden="true"></svg
+            ><span class="disc"><b data-icon="upload"></b></span>
+          </div>
+          <h2>ファイルをここにドロップ</h2>
+          <p class="small">WAV、MP3、M4A、MP4、FLAC など</p>
+          <div class="pickers">
+            <button class="primary" id="browse">
+              <b data-icon="folder"></b>ファイルを選択
+            </button>
+            <button class="try" id="sample" hidden>
+              <b data-icon="play"></b>サンプルで試す
+            </button>
+          </div>
+        </div>
+        <div id="mic" class="drop" hidden>
+          <div class="disc" id="micBadge"><b data-icon="mic"></b></div>
+          <h2 id="micTitle">マイクで録音</h2>
+          <p id="duration">00:00</p>
+          <button id="record" class="primary">録音を開始</button>
+        </div>
+        <section class="source" id="chosen" hidden>
+          <div class="sourceInfo">
+            <span class="fileIcon"><b data-icon="audio"></b></span>
+            <div class="filename">
+              <strong id="fileName"></strong><small id="fileInfo"></small>
+            </div>
+            <button class="icon" id="remove" aria-label="入力を取り消す">
+              <b data-icon="x"></b>
+            </button>
+          </div>
+          <audio controls preload="metadata" id="player"></audio>
+        </section>
+        <div id="options" class="options">
+          <label
+            ><span>音声の言語</span
+            ><span class="select"
+              ><b data-icon="globe"></b
+              ><select id="lang">
+                <option value="ja">日本語</option>
+                <option value="auto">自動判定</option></select
+              ><b data-icon="down"></b></span
+          ></label>
+          <label>
+            <span>話者分離</span>
+            <span class="select"
+              ><b data-icon="people"></b>
+              <select id="speakers">
+                <option value="auto">自動（最大4人）</option>
+                <option value="off" selected>オフ（1人用）</option></select
+              ><b data-icon="down"></b>
+            </span>
+          </label>
+          <label class="switch"
+            ><span>フィラー除去</span>
+            <input type="checkbox" id="style" checked role="switch" /><i></i>
+          </label>
+          <label class="switch"
+            ><span>時刻を表示</span>
+            <input type="checkbox" id="stamp" checked role="switch" /><i></i>
+          </label>
+        </div>
+        <p class="settingNote">
+          「えーと」などのつなぎ言葉や言い直しを減らします。発言をそのまま残す場合はフィラー除去をオフにしてください。
+        </p>
+        <div id="submit" hidden>
+          <button class="primary" id="start">
+            <b data-icon="wave"></b>文字起こしを開始
+          </button>
+          <div id="busy" role="status" hidden>
+            <div class="moving"></div>
+            <p id="progress">準備中</p>
+          </div>
+        </div>
+      </section>
+      <section class="panel results" hidden id="results">
+        <p id="sub"></p>
+        <div class="sourceInfo">
+          <span class="fileIcon"><b data-icon="audio"></b></span>
+          <div class="filename">
+            <strong id="resultName"></strong><small id="resultInfo"></small>
+          </div>
+          <button class="textbtn" id="again">再設定</button>
+        </div>
+        <audio controls id="playback" hidden></audio>
+        <div class="toolbar">
+          <h2>認識結果</h2>
+          <button class="secondary" id="copy">
+            <b data-icon="copy"></b>コピー
+          </button>
+          <button class="primary" id="export">
+            <b data-icon="download"></b>保存<b data-icon="down"></b>
+          </button>
+        </div>
+        <section id="speakersPanel" hidden>
+          <div class="labelTitle">
+            <h3>話者名を一括変更</h3>
+            <small id="detected"></small>
+          </div>
+          <div id="names"></div>
+          <p>
+            名前を入力するとすべての発言に反映されます。判定が違うときは各行の話者を変更できます。
+          </p>
+        </section>
+        <div id="editor"></div>
+        <div class="footrow">
+          <span id="count"></span><span id="saved"></span>
+        </div>
+      </section>
+      <div class="privacy">
+        <b data-icon="shield"></b
+        >音声はこのMacで処理され、外部には送信されません。
+      </div>
+      <footer>
+        <span>Cohere Transcribe 2</span><i></i><span>Q8_0</span><i></i
+        ><span>Apple Metal</span>
+      </footer>
+    </main>
+    <dialog id="history">
+      <div class="dialogTitle">
+        <h2>文字起こし履歴</h2>
+        <button class="icon" data-close aria-label="閉じる">
+          <b data-icon="x"></b>
+        </button>
+      </div>
+      <div id="recent"></div>
+      <button class="textbtn" id="clearHistory">履歴をすべて削除</button>
+    </dialog>
+    <dialog id="settings">
+      <div class="dialogTitle">
+        <h2>設定</h2>
+        <button class="icon" data-close aria-label="閉じる">
+          <b data-icon="x"></b>
+        </button>
+      </div>
+      <label class="settingRow">外観
+        <select id="theme"><option value="system">システム</option><option value="light">ライト</option><option value="dark">ダーク</option></select>
+      </label>
+      <label class="switch"
+        ><span>このブラウザに履歴を保存</span
+        ><input type="checkbox" role="switch" id="remember" /><i></i
+      ></label>
+      <p>
+        ファイル名と文字起こし結果を最大20件保存します。音声は保存しません。オフにすると、タブを閉じたときに履歴が消えます。
+      </p>
+      <h3>認識エンジン</h3>
+      <p>
+        Cohere Transcribe 2 · Q8_0 · Metal<br />話者分離：Sortformer 4spk v2.1 ·
+        F16
+      </p>
+
+    </dialog>
+    <dialog id="formats">
+      <div class="dialogTitle">
+        <h2>保存形式</h2>
+        <button class="icon" data-close aria-label="閉じる">
+          <b data-icon="x"></b>
+        </button>
+      </div>
+      <div id="exports"></div>
+    </dialog>
+    <div id="toast" hidden role="status"></div>
+  </body>
+</html>
