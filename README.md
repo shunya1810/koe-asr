@@ -9,7 +9,12 @@ Local speech recognition for Apple Silicon. Use the browser studio, the C++17 CL
 ## Homebrew
 
 ```bash
-brew tap shunya1810/koe && brew install koe-asr
+brew tap shunya1810/koe
+brew trust shunya1810/koe   # Homebrew 7 以降でサードパーティ Tap を信頼する場合
+brew install shunya1810/koe/koe-asr
+
+# メニューバーアプリ（DMG）を入れる場合
+brew install --cask shunya1810/koe/koe-asr
 ```
 
 ## メニューバーから音声入力
