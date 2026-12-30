@@ -35,10 +35,17 @@ final class Dictation: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return noErr
         }, 2, &events, nil, nil)
         bind()
+        hud.show("Koe ASR を起動中…", brief: false)
         Task { @MainActor in
             let ready = await server.ensure()
             if !processing && recording == nil { update(ready ? "待機中" : server.error) }
+            hud.show(ready ? "Koe ASR 待機中 · メニューバー / " + shortcut : server.error, brief: true)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        studio()
+        return true
     }
 
     private var held = false
