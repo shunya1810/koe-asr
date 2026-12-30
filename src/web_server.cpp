@@ -179,11 +179,13 @@ void route(Http *req, void *context) try {
     } else if (get) {
         static const map<string, const char *> assets = {
             {"/", "text/html; charset=utf-8"}, {"/ui.css", "text/css"},
+            {"/live.js", "text/javascript"}, {"/capture.js", "text/javascript"},
             {"/app.js", "text/javascript"},    {"/speakers.js", "text/javascript"},
             {"/mark.svg", "image/svg+xml"},    {"/example.wav", "audio/wav"}};
         if (!assets.count(path))
             return fail(req, 404, "Not found");
-        ifstream f(o.root / "web" / (path == "/" ? "index.html" : path.substr(1)), ios::binary);
+        auto resources = o.root.filename() == "Contents" ? o.root / "Resources" : o.root;
+        ifstream f(resources / "web" / (path == "/" ? "index.html" : path.substr(1)), ios::binary);
         if (!f)
             return fail(req, 404, "Missing asset");
         return reply(req, string(istreambuf_iterator<char>(f), {}), assets.at(path));

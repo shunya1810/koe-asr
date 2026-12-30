@@ -100,3 +100,12 @@ dialog p,#exports {margin-top:14px}
   .tab {padding:5px 12px}
   .drop {padding:16px}
 }
+#level {width:150px;height:28px}
+#elapsed {font-size:28px;font-weight:500;font-variant-numeric:tabular-nums}
+#live.running {min-height:0;padding:16px}
+.running ~ .options,.running ~ .settingNote {display:none}
+.results.streaming #editor {max-height:38vh;overflow:auto}
+@media (max-width:420px) {
+  .tab {padding:5px 8px}
+  .tab b {display:none}
+}

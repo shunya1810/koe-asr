@@ -26,3 +26,4 @@ __pycache__/
 *.opus
 *.mlpackage/
 *.mlmodel
+/dist/

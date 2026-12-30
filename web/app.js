@@ -95,7 +95,7 @@ function element(tag, txt, cls) {
   if (txt !== undefined) node.textContent = txt;
   return node;
 }
-function switchTab(mic) {
+function switchTab(mic, live = false) {
   if (busy || recorder) return;
   showError("");
   if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -107,7 +107,8 @@ function switchTab(mic) {
     $(id).load();
   }
   for (const [key, pressed] of [
-    ["tabFile", !mic],
+    ["tabLive", live],
+    ["tabFile", !mic && !live],
     ["tabMic", mic],
   ]) {
     $(key).classList.toggle("active", pressed);
@@ -116,7 +117,10 @@ function switchTab(mic) {
   $("upload").value = "";
   visible("chosen", false);
   visible("submit", false);
-  visible("drop", !mic);
+  visible("drop", !mic && !live);
+  visible("live", live);
+  $("speakers").closest("label").hidden = live;
+  $("stamp").closest("label").hidden = live;
   visible("mic", mic);
 }
 function selectFile(input) {
@@ -142,6 +146,7 @@ $("player").onloadedmetadata = () => {
       " MB";
 };
 $("tabFile").onclick = () => switchTab(false);
+$("tabLive").onclick = () => switchTab(false, true);
 $("tabMic").onclick = () => switchTab(true);
 $("browse").onclick = () => $("upload").click();
 $("upload").onchange = () => selectFile($("upload").files[0]);
@@ -181,6 +186,7 @@ window.addEventListener("drop", (event) => {
 function lock(state) {
   busy = state;
   for (const id of [
+    "tabLive",
     "tabMic",
     "tabFile",
     "remove",
@@ -385,39 +391,41 @@ function finish(task) {
   $("editor").replaceChildren();
   if (!task.cues.length)
     $("editor").append(element("p", "音声から発話を検出できませんでした。"));
-  task.cues.forEach((cue) => {
-    const line = element("div", undefined, "cue");
-    if (task.stamp && Number.isFinite(cue.start_ms)) {
-      const time = element(
-        active.url ? "button" : "span",
-        clock(cue.start_ms / 1000),
-        "time",
-      );
-      if (active.url)
-        time.onclick = () => {
-          $("playback").currentTime = cue.start_ms / 1000;
-          $("playback")
-            .play()
-            .catch(() => toast("ブラウザで音声を再生できませんでした。"));
-        };
-      line.append(time);
-    }
-    if (task.names) line.append(speakerPicker(task, cue));
-    const field = element("div", cue.text);
-    field.contentEditable = "plaintext-only";
-    field.setAttribute("aria-label", "本文 " + clock(cue.start_ms / 1000));
-    field.setAttribute("role", "textbox");
-    field.spellcheck = false;
-    field.oninput = () => {
-      cue.text = field.innerText;
-      refreshCount();
-      save();
-    };
-    line.append(field);
-    $("editor").append(line);
-  });
+  task.cues.forEach((cue) => appendCue(task, cue));
   refreshCount();
   window.scrollTo(0, 0);
+}
+
+function appendCue(task, cue) {
+  const line = element("div", undefined, "cue");
+  if (task.stamp && Number.isFinite(cue.start_ms)) {
+    const time = element(
+      active.url ? "button" : "span",
+      clock(cue.start_ms / 1000),
+      "time",
+    );
+    if (active.url)
+      time.onclick = () => {
+        $("playback").currentTime = cue.start_ms / 1000;
+        $("playback")
+          .play()
+          .catch(() => toast("ブラウザで音声を再生できませんでした。"));
+      };
+    line.append(time);
+  }
+  if (task.names) line.append(speakerPicker(task, cue));
+  const field = element("div", cue.text);
+  field.contentEditable = "plaintext-only";
+  field.setAttribute("aria-label", "本文 " + clock(cue.start_ms / 1000));
+  field.setAttribute("role", "textbox");
+  field.spellcheck = false;
+  field.oninput = () => {
+    cue.text = field.innerText;
+    refreshCount();
+    save();
+  };
+  line.append(field);
+  $("editor").append(line);
 }
 function plainText() {
   return Transcript.text(active);
@@ -742,3 +750,116 @@ fetch("/health").then(response => response.json()).then(info => {
     $("speakers").querySelector('[value="auto"]').disabled = true;
   }
 }).catch(() => {});
+
+function meter(level) {
+  const canvas = $("level");
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = getComputedStyle(canvas).color;
+  for (let i = 0; i < 25; i++) {
+    const height = 4 + Math.min(50, level * 420) * (1 - Math.abs(i - 12) / 16);
+    ctx.fillRect(i * 12 + 3, 28 - height / 2, 6, height);
+  }
+}
+
+$("listen").onclick = async () => {
+  if (busy) return;
+  lock(true);
+  showError("");
+  $("listen").disabled = true;
+  let stream, context, node;
+  function release() {
+    stream?.getTracks().forEach((track) => track.stop());
+    node?.disconnect();
+    context?.close();
+    window.removeEventListener("pagehide", release);
+  }
+  try {
+    context = new AudioContext({ sampleRate: 16000 });
+    await context.resume();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+    await context.audioWorklet.addModule("/capture.js");
+    node = new AudioWorkletNode(context, "capture");
+    const task = {
+      id: crypto.randomUUID(), created: Date.now(), name: "リアルタイム",
+      lang: $("lang").value, style: $("style").checked ? "clean" : "verbatim",
+      stamp: true, names: null, url: "", cues: [], seconds: 0, ms: 0,
+    };
+    items.unshift(task);
+    items = items.slice(0, 20);
+    finish(task);
+    $("editor").replaceChildren();
+    $("results").classList.add("streaming");
+    $("live").classList.add("running");
+    visible("form", true);
+    visible("newBtn", false);
+    visible("listen", false);
+    visible("pauseLive", true);
+    visible("stopLive", true);
+    $("sub").textContent = "発話が途切れると、ここに本文が追加されます。";
+    const session = new LiveSession(task.lang, task.style, (cue, ms) => {
+      task.cues.push(cue);
+      task.ms += ms;
+      appendCue(task, cue);
+      save();
+      if (!$("editor").contains(document.activeElement))
+        $("editor").scrollTo({ top: $("editor").scrollHeight, behavior: "smooth" });
+    }, (ms) => showError(clock(ms / 1000) + " の音声を認識できませんでした。"));
+    let paused = false;
+    let stopping = false;
+    $("pauseLive").onclick = () => {
+      paused = !paused;
+      $("pauseLive").disabled = true;
+      node.port.postMessage(paused ? "pause" : "resume");
+    };
+    $("stopLive").onclick = () => {
+      if (stopping) return;
+      stopping = true;
+      $("pauseLive").disabled = $("stopLive").disabled = true;
+      $("stopLive").textContent = "変換中…";
+      node.port.postMessage("stop");
+    };
+    stream.getAudioTracks()[0].onended = $("stopLive").onclick;
+    window.addEventListener("pagehide", release);
+    node.port.onmessage = async ({ data }) => {
+      if (typeof data !== "string") {
+        const level = session.push(data);
+        task.seconds = session.offset / 16000;
+        if (session.offset % 1600 === 0) {
+          meter(level);
+          $("elapsed").textContent = clock(task.seconds);
+          $("resultInfo").textContent = clock(task.seconds);
+        }
+        return;
+      }
+      meter(0);
+      if (data === "pause") session.flush();
+      if (data !== "stop") {
+        $("pauseLive").textContent = paused ? "再開" : "一時停止";
+        $("pauseLive").disabled = stopping;
+        return;
+      }
+      release();
+      await session.flush();
+      $("live").classList.remove("running");
+      $("results").classList.remove("streaming");
+      visible("pauseLive", false);
+      visible("stopLive", false);
+      visible("listen", true);
+      $("stopLive").textContent = "停止して終了";
+      $("pauseLive").textContent = "一時停止";
+      $("elapsed").textContent = "00:00";
+      $("pauseLive").disabled = $("stopLive").disabled = false;
+      lock(false);
+      finish(task);
+      save();
+    };
+    context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+  } catch {
+    release();
+    lock(false);
+    showError("マイクの許可とブラウザの AudioWorklet 対応を確認してください。");
+  } finally {
+    $("listen").disabled = false;
+  }
+};

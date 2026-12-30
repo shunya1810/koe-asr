@@ -6,6 +6,53 @@ Local speech recognition for Apple Silicon. Use the browser studio, the C++17 CL
 
 **モデルの利用条件**　Cohere Transcribe 2.0 は [Apache 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)、話者分離用の NVIDIA Sortformer は [NVIDIA Open Model License](https://huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2.1) に従います。利用や再配布の前に、使用するモデルの条件を確認してください。[帰属表示](THIRD_PARTY_NOTICES.md)
 
+## Homebrew
+
+```bash
+brew tap shunya1810/koe && brew install koe-asr
+```
+
+## メニューバーから音声入力
+
+Apple Silicon と macOS 14 以降で使えます。DMG を開き、**Koe ASR.app** を「アプリケーション」にドラッグします。認識モデルは別途用意してください。ソースから取得する場合は、下の Quickstart の手順でリポジトリを開き、次を実行します。
+
+```bash
+./scripts/setup.sh --download-models
+mkdir -p "$HOME/Library/Application Support/koe-asr/models"
+cp -L models/cohere-transcribe-2.0-Q8_0.gguf "$HOME/Library/Application Support/koe-asr/models/"
+```
+
+アプリは環境変数 `KOE_ASR_MODEL`、上記のフォルダ、開発用リポジトリの `models/` の順でモデルを探します。起動時に `http://127.0.0.1:8732/ping` を確認し、応答があればそのサーバーを使います。アプリが起動したサーバーは終了時に停止します。
+
+1. アプリを開き、文章を入力したいアプリにカーソルを置きます。
+2. **Option + Space** で録音を開始します。初回はマイクの利用を許可します。もう一度押すと変換し、カーソル位置に貼り付けます。録音の上限は1回120秒です。
+3. 自動入力には「システム設定」→「プライバシーとセキュリティ」→「アクセシビリティ」で Koe ASR を許可します。許可前は結果をクリップボードにコピーします。メニューから直前の結果を再度コピーできます。
+
+波形アイコンのメニューで Control + Space や「押している間だけ録音」を選べます。日本語、フィラー除去、自動ペーストが初期設定です。ペースト後に以前のクリップボードの文字列を戻す設定は、メニューで切り替えられます。
+
+### アプリと DMG のビルド
+
+```bash
+./scripts/build_app.sh
+./scripts/package_dmg.sh
+```
+
+DMG の作成時にもアプリをビルドします。`dist/Koe ASR.app` と `dist/Koe-ASR-arm64.dmg` にサーバー、libevent、Studio を同梱します。ビルドには Swift と Quickstart の開発環境が必要です。配布先での Homebrew のインストールは不要です。
+
+ローカルビルドにはアドホック署名を使います。開発者 ID による署名と公証はありません。初回起動時に Gatekeeper がブロックした場合、入手元を確認した上で次を実行します。
+
+```bash
+xattr -cr "/Applications/Koe ASR.app"
+```
+
+## Studio のリアルタイム文字起こし
+
+メニューから「スタジオ Web UI を開く」を選ぶか、`./koe-asr serve --open` を実行します。「リアルタイム」で言語とフィラー除去を選び、録音を開始してください。
+
+ブラウザがマイク音声を 16 kHz モノラルに変換し、音量と周囲の雑音から発話を検出します。約0.6秒以上話して約0.8秒黙ると、発話を順に認識します。長い発話は12秒で区切ります。時刻は一時停止を除いた録音開始からの経過時間です。
+
+「一時停止」や「停止して終了」を押すと短い末尾も認識に回します。「再開」で録音を続けられます。本文はクリックして編集でき、コピーと TXT・JSON・SRT・VTT 保存に対応します。リアルタイムでは話者分離はオフです。自動テストで発話の区切りと送信順を確認するには Node.js 18 以上を使用します。
+
 ## Quickstart
 
 Apple Silicon 搭載の Mac、Xcode Command Line Tools、Git、CMake 3.21 以上、Python 3.9 以上、libevent を使います。クローンする場合は、シェル変数 `REPOSITORY_URL` にリポジトリの URL を設定してください。

@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -90,6 +91,19 @@ class Server(unittest.TestCase):
         self.assertEqual(self.request("/", {"Origin": "https://evil.test"})[0], 403)
         self.assertEqual(self.request("/transcribe", {"Content-Type": "application/octet-stream"}, b"x")[0], 403)
         self.assertEqual(self.request("/../sources.json")[0], 404)
+
+    def test_live(self):
+        self.start()
+        self.assertIn("リアルタイム", self.request("/")[1].decode())
+        for path in ("/live.js", "/capture.js"):
+            self.assertEqual(self.request(path)[0], 200)
+        headers = {"Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/octet-stream"}
+        for _ in range(2):
+            self.assertEqual(self.request("/transcribe", headers, b"x")[0], 400)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for Web Audio tests")
+    def test_live_queue(self):
+        subprocess.run(["node", ROOT / "tests/live.js"], check=True)
 
     def test_api(self):
         self.start(True)

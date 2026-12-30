@@ -7,6 +7,7 @@
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/ui.css" />
     <script src="/speakers.js" defer></script>
+    <script src="/live.js" defer></script>
     <script src="/app.js" defer></script>
   </head>
   <body>
@@ -21,6 +22,9 @@
           </button>
           <button class="tab" id="tabMic" aria-pressed="false">
             <b data-icon="mic"></b>マイク録音
+          </button>
+          <button class="tab" id="tabLive" aria-pressed="false">
+            <b data-icon="wave"></b>リアルタイム
           </button>
         </div>
         <div class="actions">
@@ -59,6 +63,15 @@
             <button class="try" id="sample" hidden>
               <b data-icon="play"></b>サンプルで試す
             </button>
+          </div>
+        </div>
+        <div id="live" class="drop" hidden>
+          <canvas id="level" width="300" height="56" aria-label="入力レベル"></canvas>
+          <h2 id="elapsed">00:00</h2>
+          <div class="actions">
+            <button id="listen" class="primary">リアルタイムを開始</button>
+            <button id="pauseLive" class="secondary" hidden>一時停止</button>
+            <button id="stopLive" class="primary" hidden>停止して終了</button>
           </div>
         </div>
         <div id="mic" class="drop" hidden>
